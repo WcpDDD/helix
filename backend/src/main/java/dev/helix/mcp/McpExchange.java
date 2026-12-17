@@ -27,7 +27,54 @@ final class McpExchange {
 
 	}
 
+	interface Calls {
+
+		String submit(String kind, String title, Map<String, String> fields);
+
+		String listIssues(String state, int limit);
+
+		String scheduleGoal(int issue, String goal);
+
+		default String hitlStatus(int issue) {
+			throw new IllegalStateException("hitl_status 没有接上。");
+		}
+
+		default String hitlReply(int issue, String reply) {
+			throw new IllegalStateException("hitl_reply 没有接上。");
+		}
+
+		default String askAgent(String text) {
+			throw new IllegalStateException("ask_agent 没有接上。");
+		}
+
+		default String agentResult(String id) {
+			throw new IllegalStateException("agent_result 没有接上。");
+		}
+
+	}
+
 	static JsonNode handle(JsonNode request, Submit submit) {
+		return handle(request, new Calls() {
+
+			@Override
+			public String submit(String kind, String title, Map<String, String> fields) {
+				return submit.submit(kind, title, fields);
+			}
+
+			@Override
+			public String listIssues(String state, int limit) {
+				throw new IllegalStateException("list_issues 没有接上。");
+			}
+
+			@Override
+			public String scheduleGoal(int issue, String goal) {
+				throw new IllegalStateException("schedule_goal 没有接上。");
+			}
+
+		});
+	}
+
+	static JsonNode handle(JsonNode request, Calls calls) {
 		if (request == null || !request.isObject()) {
 			return error(null, -32600, "请求不是 JSON 对象。");
 		}
@@ -47,7 +94,7 @@ final class McpExchange {
 			case "initialize" -> result(id, initialize());
 			case "ping" -> result(id, JSON.createObjectNode());
 			case "tools/list" -> result(id, McpCatalog.tools());
-			case "tools/call" -> result(id, call(request.get("params"), submit));
+			case "tools/call" -> result(id, call(request.get("params"), calls));
 			default -> error(id, -32601, "没有这个方法。");
 		};
 	}
@@ -65,36 +112,118 @@ final class McpExchange {
 		return body;
 	}
 
-	private static ObjectNode call(JsonNode params, Submit submit) {
+	private static ObjectNode call(JsonNode params, Calls calls) {
 		String name = params == null ? "" : text(params.get("name"));
-		if (!McpCatalog.TOOL.equals(name)) {
-			return toolError("没有这个工具。用 submit_task 提交需求或缺陷。");
-		}
-		JsonNode arguments = params.get("arguments");
-		if (arguments == null || !arguments.isObject()) {
-			return toolError("arguments 要是对象，里面有 kind、title、fields。");
-		}
-		String kind = text(arguments.get("kind"));
-		String title = text(arguments.get("title"));
-		Map<String, String> fields = fields(arguments.get("fields"));
-		if (fields == null) {
-			return toolError("fields 要是对象。需求 feature 填：" + String.join("、", ProposalFields.feature())
-					+ "。缺陷 bug 填：" + String.join("、", ProposalFields.bug()) + "。");
+		JsonNode arguments = params == null ? null : params.get("arguments");
+		if (arguments != null && !arguments.isNull() && !arguments.isObject()) {
+			return toolError("arguments 要是对象。");
 		}
 		try {
-			return toolText(submit.submit(kind, title, fields), false);
+			return switch (name) {
+				case McpCatalog.LIST -> toolText(calls.listIssues(state(arguments), limit(arguments)), false);
+				case McpCatalog.GOAL -> toolText(calls.scheduleGoal(issue(arguments), goal(arguments)), false);
+				case McpCatalog.HITL -> toolText(calls.hitlStatus(issue(arguments)), false);
+				case McpCatalog.REPLY -> toolText(calls.hitlReply(issue(arguments), reply(arguments)), false);
+				case McpCatalog.TOOL -> toolText(calls.submit(kind(arguments), title(arguments), fields(arguments)), false);
+				case McpCatalog.ASK -> toolText(calls.askAgent(prompt(arguments)), false);
+				case McpCatalog.RESULT -> toolText(calls.agentResult(requestId(arguments)), false);
+				default -> toolError("没有这个工具。可以用 list_issues、schedule_goal、hitl_status、hitl_reply、submit_task、ask_agent、agent_result。");
+			};
 		}
 		catch (RuntimeException exception) {
 			return toolText(failure(exception), true);
 		}
 	}
 
-	private static Map<String, String> fields(JsonNode node) {
+	private static String state(JsonNode arguments) {
+		String value = arguments == null ? "" : text(arguments.get("state"));
+		if (value.isEmpty()) {
+			return "opened";
+		}
+		if (!value.equals("opened") && !value.equals("closed") && !value.equals("all")) {
+			throw new IllegalArgumentException("state 只能是 opened、closed 或 all。");
+		}
+		return value;
+	}
+
+	private static int limit(JsonNode arguments) {
+		if (arguments == null || arguments.get("limit") == null || arguments.get("limit").isNull()) {
+			return 50;
+		}
+		JsonNode node = arguments.get("limit");
+		if (!node.isIntegralNumber()) {
+			throw new IllegalArgumentException("limit 要是 1 到 100 的整数。");
+		}
+		int value = node.intValue();
+		if (value < 1 || value > 100) {
+			throw new IllegalArgumentException("limit 要是 1 到 100 的整数。");
+		}
+		return value;
+	}
+
+	private static int issue(JsonNode arguments) {
+		JsonNode node = arguments == null ? null : arguments.get("issue");
+		int value = node != null && node.isIntegralNumber() ? node.intValue() : 0;
+		if (value <= 0) {
+			throw new IllegalArgumentException("issue 要是 GitLab issue 编号。");
+		}
+		return value;
+	}
+
+	private static String goal(JsonNode arguments) {
+		String value = arguments == null ? "" : text(arguments.get("goal"));
+		if (value.isEmpty()) {
+			throw new IllegalArgumentException("goal 要写这一轮要达成的目标。");
+		}
+		return value;
+	}
+
+	private static String prompt(JsonNode arguments) {
+		String value = arguments == null ? "" : text(arguments.get("text"));
+		if (value.isEmpty()) {
+			throw new IllegalArgumentException("text 要写给主 agent 的请求。");
+		}
+		return value;
+	}
+
+	private static String requestId(JsonNode arguments) {
+		String value = arguments == null ? "" : text(arguments.get("id"));
+		if (value.isEmpty()) {
+			throw new IllegalArgumentException("id 要带上 ask_agent 返回的请求编号。");
+		}
+		return value;
+	}
+
+	private static String reply(JsonNode arguments) {
+		String value = arguments == null ? "" : text(arguments.get("reply"));
+		if (value.isEmpty()) {
+			throw new IllegalArgumentException("reply 要写对这次确认的回复。");
+		}
+		return value;
+	}
+
+	private static String kind(JsonNode arguments) {
+		if (arguments == null || !arguments.isObject()) {
+			throw new IllegalArgumentException("arguments 要是对象，里面有 kind、title、fields。");
+		}
+		return text(arguments.get("kind"));
+	}
+
+	private static String title(JsonNode arguments) {
+		return text(arguments.get("title"));
+	}
+
+	private static Map<String, String> fields(JsonNode arguments) {
+		if (arguments == null || !arguments.isObject()) {
+			throw new IllegalArgumentException("arguments 要是对象，里面有 kind、title、fields。");
+		}
+		JsonNode node = arguments.get("fields");
 		if (node == null || node.isNull()) {
 			return Map.of();
 		}
 		if (!node.isObject()) {
-			return null;
+			throw new IllegalArgumentException("fields 要是对象。需求 feature 填：" + String.join("、", ProposalFields.feature())
+					+ "。缺陷 bug 填：" + String.join("、", ProposalFields.bug()) + "。");
 		}
 		Map<String, String> fields = new LinkedHashMap<>();
 		for (Map.Entry<String, JsonNode> entry : node.properties()) {
@@ -127,10 +256,11 @@ final class McpExchange {
 				return "GitLab 身份无效。";
 			}
 		}
-		if (exception instanceof IllegalArgumentException && exception.getMessage() != null && !exception.getMessage().isBlank()) {
+		if ((exception instanceof IllegalArgumentException || exception instanceof IllegalStateException)
+				&& exception.getMessage() != null && !exception.getMessage().isBlank()) {
 			return exception.getMessage();
 		}
-		return "任务没有建起来。";
+		return "没有完成。";
 	}
 
 	private static ObjectNode toolError(String text) {

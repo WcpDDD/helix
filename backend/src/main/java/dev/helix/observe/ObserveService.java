@@ -92,6 +92,39 @@ public class ObserveService {
 		return List.copyOf(cards);
 	}
 
+	public void stop(ProjectEntity project, String place, String workerId, int issue, String agent, String sessionId) {
+		if ("server".equals(place)) {
+			if (!home.stop(project.getId(), sessionId)) {
+				throw new org.springframework.web.server.ResponseStatusException(
+						org.springframework.http.HttpStatus.CONFLICT, "这一轮没有在进行。");
+			}
+			return;
+		}
+		if (!"worker".equals(place)) {
+			throw new org.springframework.web.server.ResponseStatusException(
+					org.springframework.http.HttpStatus.NOT_FOUND, "没有这条运行。");
+		}
+		AgentPresence.Sight sight = presence.sights().stream()
+				.filter(item -> item.workerId().equals(workerId) && item.issue() == issue && same(item.agent(), agent))
+				.findFirst()
+				.orElse(null);
+		if (sight == null || !belongs(project.getId(), sight)) {
+			throw new org.springframework.web.server.ResponseStatusException(
+					org.springframework.http.HttpStatus.CONFLICT, "这一轮没有在进行。");
+		}
+		CallableWorker worker = registry.live(sight.workerId()).orElse(null);
+		if (worker == null) {
+			throw new org.springframework.web.server.ResponseStatusException(
+					org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "这个 worker 不存活。");
+		}
+		WorkerConversationClient.Exchange exchange = conversations.post(worker.address(),
+				"/sessions/" + issue + "/stop" + query(sight.agent()), "{}");
+		if (exchange.status() < 200 || exchange.status() >= 300) {
+			throw new org.springframework.web.server.ResponseStatusException(
+					org.springframework.http.HttpStatus.BAD_GATEWAY, "会话没有终止。");
+		}
+	}
+
 	public RunDetail open(ProjectEntity project, String place, String workerId, int issue, String agent, String sessionId) {
 		if ("server".equals(place)) {
 			return server(project.getId(), sessionId);

@@ -1,0 +1,65 @@
+{
+  "name": "helix-chat",
+  "displayName": "Helix 会话",
+  "publisher": "helix",
+  "version": "0.2.0",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "helix-chat",
+          "title": "Chat",
+          "icon": "media/chat.svg"
+        }
+      ]
+    },
+    "views": {
+      "helix-chat": [
+        {
+          "type": "webview",
+          "id": "helix.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "helix.chat.new",
+        "title": "Helix: 新对话"
+      },
+      {
+        "command": "helix.chat.addSelection",
+        "title": "Helix: 把选区加到对话"
+      },
+      {
+        "command": "helix.chat.focus",
+        "title": "Helix: 打开对话"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "helix.chat.new",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n"
+      },
+      {
+        "command": "helix.chat.addSelection",
+        "key": "ctrl+l",
+        "mac": "cmd+l",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "helix.chat.focus",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l"
+      }
+    ]
+  }
+}

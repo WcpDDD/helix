@@ -16,6 +16,7 @@ class TaskBoardArrangeTest {
 				version: 1
 				tasks:
 				  - main: 21
+				    debug_env: "https://debug.example/app"
 				    children:
 				      - 22
 				""");
@@ -35,6 +36,8 @@ class TaskBoardArrangeTest {
 		assertThat(detached.status()).isEqualTo("已关闭");
 		assertThat(detached.issues()).isEmpty();
 		assertThat(practice.hitl()).isFalse();
+		assertThat(practice.debugEnv()).isEqualTo("https://debug.example/app");
+		assertThat(detached.debugEnv()).isEmpty();
 	}
 
 	@Test

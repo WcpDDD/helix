@@ -32,14 +32,17 @@ public class TaskStatusService {
 
 	private final IssueListCache issueLists;
 
+	private final SpecArchive specArchive;
+
 	public TaskStatusService(IssueRepository issues, ProjectRepository projects, GitlabIssueClient gitlab,
-			WorkspaceBoard boards, ReleasePlanStore releases, IssueListCache issueLists) {
+			WorkspaceBoard boards, ReleasePlanStore releases, IssueListCache issueLists, SpecArchive specArchive) {
 		this.issues = issues;
 		this.projects = projects;
 		this.gitlab = gitlab;
 		this.boards = boards;
 		this.releases = releases;
 		this.issueLists = issueLists;
+		this.specArchive = specArchive;
 	}
 
 	@Transactional
@@ -68,7 +71,7 @@ public class TaskStatusService {
 
 	@Transactional
 	public Transition transition(String accessToken, long projectId, int number, String requested, String releaseOn,
-			List<String> owners) {
+			List<String> owners, String triggeredBy) {
 		if (!IssueStatusText.STATUSES.contains(requested)) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
 		}
@@ -79,13 +82,16 @@ public class TaskStatusService {
 		ProjectEntity project = projects.findById(projectId)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
 		if (release != null) {
-			releases.save(project, number, release);
+			releases.save(project, number, release, triggeredBy);
 		}
 		List<String> people = people(owners, false);
 		if (people != null) {
 			String creator = boards.current(projectId).authorOf(number);
-			boards.record(project, accessToken, number, creator.isBlank() ? cachedAuthor(projectId, number) : null,
-					people);
+			boards.record(project, number, creator.isBlank() ? cachedAuthor(projectId, number) : null, people,
+					triggeredBy);
+		}
+		if ("已上线".equals(requested)) {
+			specArchive.publish(project, number, triggeredBy);
 		}
 		GitlabIssueClient.IssueDetail detail = load(accessToken, project, number);
 		String current = detail.description() == null ? "" : detail.description();
@@ -110,14 +116,41 @@ public class TaskStatusService {
 		return new Transition(requested, stage, true, release == null ? null : release.toString());
 	}
 
-	public String schedule(long projectId, int number, String releaseOn) {
+	public Transition markShipped(String accessToken, long projectId, int number) {
+		if (boards.current(projectId).isChild(number)) {
+			throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+		}
+		ProjectEntity project = projects.findById(projectId)
+				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+		String requested = "已上线";
+		String stage = "上线";
+		GitlabIssueClient.IssueDetail detail = load(accessToken, project, number);
+		String current = detail.description() == null ? "" : detail.description();
+		String next = IssueStatusText.withStatus(current, requested, stage);
+		List<String> remove = IssueStatusText.statusLabelsToRemove(detail.labels(), null);
+		try {
+			gitlab.writeStatus(accessToken, project.getGitHost(), project.getGitOwner(), project.getGitRepo(), number,
+					next, null, remove, true);
+		}
+		catch (GitlabIssueException exception) {
+			if (exception.status() == 401 || exception.status() == 403) {
+				throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+			}
+			throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "没有标成已上线。");
+		}
+		issues.findInProject(projectId, number).ifPresent(main -> adopt(main, requested, stage));
+		issueLists.revise(projectId, number, next, labelsAfter(detail.labels(), null, remove), true);
+		return new Transition(requested, stage, true, null);
+	}
+
+	public String schedule(long projectId, int number, String releaseOn, String triggeredBy) {
 		LocalDate release = releaseDate(releaseOn);
 		if (boards.current(projectId).isChild(number)) {
 			throw new ResponseStatusException(HttpStatus.NOT_FOUND);
 		}
 		ProjectEntity project = projects.findById(projectId)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
-		releases.save(project, number, release);
+		releases.save(project, number, release, triggeredBy);
 		return release.toString();
 	}
 
@@ -145,7 +178,8 @@ public class TaskStatusService {
 		return "";
 	}
 
-	public List<String> assignOwners(String accessToken, long projectId, int number, List<String> owners) {
+	public List<String> assignOwners(String accessToken, long projectId, int number, List<String> owners,
+			String triggeredBy) {
 		List<String> people = people(owners, true);
 		if (boards.current(projectId).isChild(number)) {
 			throw new ResponseStatusException(HttpStatus.NOT_FOUND);
@@ -153,7 +187,7 @@ public class TaskStatusService {
 		ProjectEntity project = projects.findById(projectId)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
 		String creator = boards.current(projectId).authorOf(number);
-		boards.record(project, accessToken, number, creator.isBlank() ? cachedAuthor(projectId, number) : null, people);
+		boards.record(project, number, creator.isBlank() ? cachedAuthor(projectId, number) : null, people, triggeredBy);
 		return people;
 	}
 

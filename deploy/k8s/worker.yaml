@@ -10,6 +10,9 @@ spec:
     - name: http
       port: 8091
       targetPort: 8091
+    - name: code
+      port: 8092
+      targetPort: 8092
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -32,7 +35,7 @@ spec:
         - name: harbor-secret
       initContainers:
         - name: prepare
-          image: harbor.oalite.com/devops/helix-worker:20261105-1
+          image: harbor.oalite.com/devops/helix-worker:20261215-1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "mkdir -p /var/helix/workers /var/helix/agentkit/worker"]
           volumeMounts:
@@ -40,7 +43,7 @@ spec:
               mountPath: /var/helix
       containers:
         - name: worker
-          image: harbor.oalite.com/devops/helix-worker:20261105-1
+          image: harbor.oalite.com/devops/helix-worker:20261215-1
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -57,7 +60,7 @@ spec:
             - name: DOCKER_TLS_CERTDIR
               value: ""
             - name: NO_PROXY
-              value: .oalite.com,.svc,.cluster.local,localhost,127.0.0.1,docker.gitlab-runner
+              value: ".oalite.com,.svc,.cluster.local,localhost,127.0.0.1,docker.gitlab-runner,*.myqcloud.com,.myqcloud.com"
             - name: KUBECONFIG
               value: /root/.kube/config
             - name: JAVA8_HOME
@@ -66,6 +69,8 @@ spec:
               value: /opt/jdk-21
             - name: JAVA_HOME
               value: /opt/jdk-21
+            - name: AGENTKIT_MODEL
+              value: glm-5.3
           startupProbe:
             tcpSocket:
               port: 8091

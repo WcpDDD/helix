@@ -2,6 +2,7 @@ package dev.helix.worker;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,6 +25,7 @@ import tools.jackson.databind.node.ObjectNode;
 
 import dev.helix.agentkit.AgentKitRuntime.RunSink;
 
+import io.agentkit.api.AgentSystemBase;
 import io.agentkit.api.execution.ExecutionChunk;
 import io.agentkit.api.execution.ExecutionEvent;
 import io.agentkit.api.execution.ExecutionPhase;
@@ -92,18 +94,12 @@ public final class ConversationBoard {
 			return new WorkerSessions.Result(400, detail("消息格式不对。"));
 		}
 		String text = request.path("text").asString("").strip();
-		if (text.isEmpty()) {
+		List<Attachment> files = attachments(request);
+		if (text.isEmpty() && files.isEmpty()) {
 			return new WorkerSessions.Result(400, detail("要说一句让这个 agent 做的事。"));
 		}
-		List<String> files = new ArrayList<>();
-		JsonNode listed = request.get("files");
-		if (listed != null && listed.isArray()) {
-			for (JsonNode item : listed) {
-				String path = item.asString("").strip();
-				if (!path.isEmpty()) {
-					files.add(path);
-				}
-			}
+		if (text.isEmpty()) {
+			text = "请看这些附件。";
 		}
 		IssueTalk talk = talk(issueNumber, agentId);
 		synchronized (talk.lock) {
@@ -113,10 +109,15 @@ public final class ConversationBoard {
 			talk.busy = true;
 		}
 		Path workspace;
+		List<URI> remote = new ArrayList<>();
 		try {
 			workspace = IssueWorkspace.open(root, issueNumber, environment);
-			for (String file : files) {
-				Path resolved = resolve(workspace, file);
+			for (Attachment file : files) {
+				if (remote(file.path())) {
+					remote.add(URI.create(file.path()));
+					continue;
+				}
+				Path resolved = resolve(workspace, file.path());
 				if (!Files.isRegularFile(resolved)) {
 					throw new WorkspaceException("附件不在工作区里。");
 				}
@@ -127,16 +128,20 @@ public final class ConversationBoard {
 				talk.busy = false;
 			}
 			String message = exception.getMessage() == null ? "消息没有送出去。" : exception.getMessage();
-			int status = exception instanceof WorkspaceException ? 400 : 503;
+			int status = exception instanceof WorkspaceException || exception instanceof IllegalArgumentException ? 400 : 503;
 			return new WorkerSessions.Result(status, detail(message));
 		}
 		long assistant = appendPair(talk, text, files);
 		String prompt = text;
 		if (!files.isEmpty()) {
-			prompt = text + "\n\n附件：\n- " + String.join("\n- ", files);
+			StringBuilder lines = new StringBuilder();
+			for (Attachment file : files) {
+				lines.append("- ").append(file.path()).append('\n');
+			}
+			prompt = text + "\n\n附件：\n" + lines.toString().strip();
 		}
 		try {
-			start(talk, issueNumber, assistant, prompt, workspace, AgentProfile.read(request), userEnv(request));
+			start(talk, issueNumber, assistant, prompt, workspace, AgentProfile.read(request), userEnv(request), remote);
 		}
 		catch (RuntimeException ignored) {
 			// 失败已经写进这条回复。
@@ -147,6 +152,95 @@ public final class ConversationBoard {
 		payload.set("user", copy(user));
 		payload.set("assistant", copy(reply));
 		return new WorkerSessions.Result(200, json.writeValueAsString(payload));
+	}
+
+	public WorkerSessions.Result stop(int issueNumber, String agentId) {
+		String name = agentId == null ? "" : agentId;
+		IssueTalk talk = talks.get(issueNumber + ":" + name);
+		if (talk == null) {
+			return new WorkerSessions.Result(409, "{\"detail\":\"这一轮没有在进行。\"}");
+		}
+		String thread = null;
+		synchronized (talk.lock) {
+			if (!talk.busy) {
+				return new WorkerSessions.Result(409, "{\"detail\":\"这一轮没有在进行。\"}");
+			}
+			ensureCurrent(talk);
+			thread = current(talk).threadId;
+			ObjectNode running = null;
+			for (JsonNode node : talk.messages) {
+				if ("assistant".equals(node.path("role").asString("")) && "running".equals(node.path("status").asString(""))
+						&& node instanceof ObjectNode message) {
+					running = message;
+				}
+			}
+			if (running != null) {
+				if (joined(running, "text").isEmpty()) {
+					appendText(talk, running, "text", "这轮被终止了。");
+				}
+				running.put("status", "failed");
+				publish(talk, running.path("seq").asLong(), "done", statusNode("failed"));
+			}
+			talk.busy = false;
+			save(talk);
+		}
+		if (thread != null && !thread.isBlank()) {
+			runner.cancel(thread);
+		}
+		return new WorkerSessions.Result(200, "{\"stopped\":true}");
+	}
+
+	public WorkerSessions.Result workSessions(int issueNumber, String agentId) {
+		IssueTalk talk = talk(issueNumber, agentId);
+		synchronized (talk.lock) {
+			boolean changed = ensureCurrent(talk);
+			if (changed) {
+				save(talk);
+			}
+			return new WorkerSessions.Result(200, json.writeValueAsString(sessionsPayload(talk, null)));
+		}
+	}
+
+	public WorkerSessions.Result openWork(int issueNumber, String agentId) {
+		String name = agentId == null ? "" : agentId.strip();
+		if (name.isEmpty()) {
+			return new WorkerSessions.Result(400, detail("这条会话不能新开。"));
+		}
+		if ("manager".equals(name)) {
+			return new WorkerSessions.Result(400, detail("manager 仍用原来的会话。"));
+		}
+		IssueTalk talk = talk(issueNumber, name);
+		synchronized (talk.lock) {
+			if (talk.busy) {
+				return new WorkerSessions.Result(409, detail("上一轮还在进行。"));
+			}
+			ensureCurrent(talk);
+			WorkSession current = current(talk);
+			boolean used = false;
+			for (JsonNode node : talk.messages) {
+				if (current.id.equals(node.path("sessionId").asString(""))) {
+					used = true;
+					break;
+				}
+			}
+			WorkSession opened = current;
+			if (used) {
+				for (WorkSession session : talk.sessions) {
+					session.current = false;
+				}
+				opened = new WorkSession();
+				opened.id = nextSessionId(talk);
+				opened.threadId = UUID.randomUUID().toString();
+				opened.openedAt = System.currentTimeMillis();
+				opened.current = true;
+				talk.sessions.add(opened);
+			}
+			else if (opened.threadId == null || opened.threadId.isBlank()) {
+				opened.threadId = UUID.randomUUID().toString();
+			}
+			save(talk);
+			return new WorkerSessions.Result(200, json.writeValueAsString(sessionsPayload(talk, opened.id)));
+		}
 	}
 
 	public WorkerSessions.Result list(int issueNumber, Long before) {
@@ -172,6 +266,10 @@ public final class ConversationBoard {
 				item.put("role", message.path("role").asString(""));
 				item.put("status", message.path("status").asString(""));
 				item.put("createdAt", message.path("createdAt").asLong());
+				String sessionId = message.path("sessionId").asString("").strip();
+				if (!sessionId.isEmpty()) {
+					item.put("sessionId", sessionId);
+				}
 				item.put("preview", preview(message));
 				messages.add(item);
 			}
@@ -303,14 +401,16 @@ public final class ConversationBoard {
 	}
 
 	private void start(IssueTalk talk, int issueNumber, long assistant, String prompt, Path workspace, AgentProfile profile,
-			Map<String, String> userEnv) {
+			Map<String, String> userEnv, List<URI> files) {
 		String threadId;
 		synchronized (talk.lock) {
-			if (talk.threadId == null || talk.threadId.isBlank()) {
-				talk.threadId = UUID.randomUUID().toString();
+			ensureCurrent(talk);
+			WorkSession session = current(talk);
+			if (session.threadId == null || session.threadId.isBlank()) {
+				session.threadId = UUID.randomUUID().toString();
 				save(talk);
 			}
-			threadId = talk.threadId;
+			threadId = session.threadId;
 		}
 		AgentProfile turn = profile == null ? new AgentProfile("", List.of()) : profile;
 		Map<String, String> env = new LinkedHashMap<>(IssueWorkspace.gitlab(environment));
@@ -319,7 +419,7 @@ public final class ConversationBoard {
 		}
 		try {
 			runner.start(threadId, prompt, workspace, Map.copyOf(env), new TurnSink(issueNumber, talk.agentId, assistant),
-					turn.resolve(workspace));
+					turn.resolve(workspace), files == null ? List.of() : files);
 		}
 		catch (RuntimeException exception) {
 			finish(issueNumber, talk.agentId, assistant, "failed", safe(exception.getMessage()));
@@ -327,20 +427,23 @@ public final class ConversationBoard {
 		}
 	}
 
-	private long appendPair(IssueTalk talk, String text, List<String> files) {
+	private long appendPair(IssueTalk talk, String text, List<Attachment> files) {
 		synchronized (talk.lock) {
+			ensureCurrent(talk);
+			String sessionId = current(talk).id;
 			long userSeq = nextSeq(talk);
 			ObjectNode user = talk.messages.addObject();
 			user.put("seq", userSeq);
 			user.put("role", "user");
 			user.put("status", "done");
 			user.put("createdAt", System.currentTimeMillis());
+			user.put("sessionId", sessionId);
 			ArrayNode parts = user.putArray("parts");
 			ObjectNode textPart = parts.addObject();
 			textPart.put("kind", "text");
 			textPart.put("text", text);
-			for (String file : files) {
-				addFile(parts, file);
+			for (Attachment file : files) {
+				addFile(parts, file.path(), file.name());
 			}
 			long assistant = userSeq + 1;
 			ObjectNode reply = talk.messages.addObject();
@@ -348,6 +451,7 @@ public final class ConversationBoard {
 			reply.put("role", "assistant");
 			reply.put("status", "running");
 			reply.put("createdAt", System.currentTimeMillis());
+			reply.put("sessionId", sessionId);
 			reply.putArray("parts");
 			save(talk);
 			return assistant;
@@ -482,7 +586,10 @@ public final class ConversationBoard {
 				talk.busy = false;
 				return;
 			}
-			if (detail != null && !detail.isBlank() && joined(message, "text").isEmpty()) {
+			if ("failed".equals(status) && contextFull(detail)) {
+				appendText(talk, message, "text", contextFullNote(talk, seq, workspace(issueNumber)));
+			}
+			else if (detail != null && !detail.isBlank() && joined(message, "text").isEmpty()) {
 				appendText(talk, message, "text", safe(detail));
 			}
 			message.put("status", status);
@@ -490,6 +597,72 @@ public final class ConversationBoard {
 			publish(talk, seq, "done", statusNode(status));
 			save(talk);
 		}
+	}
+
+	private Path workspace(int issueNumber) {
+		try {
+			return IssueWorkspace.open(root, issueNumber, environment);
+		}
+		catch (RuntimeException exception) {
+			return null;
+		}
+	}
+
+	private String contextFullNote(IssueTalk talk, long assistantSeq, Path workspace) {
+		ensureCurrent(talk);
+		String thread = current(talk).threadId;
+		String logical = thread == null || thread.isBlank() ? "没有" : AgentSystemBase.transcriptDir(null, thread);
+		String absolute = "没有";
+		if (workspace != null && thread != null && !thread.isBlank()) {
+			absolute = AgentSystemBase.transcriptRoot(null, workspace).resolve(thread).toString();
+		}
+		String asked = clip(userText(talk, assistantSeq), 800);
+		String done = clip(joined(message(talk, assistantSeq), "text"), 800);
+		if (asked.isBlank()) {
+			asked = "没有记下";
+		}
+		if (done.isBlank()) {
+			done = "还没有写出正文";
+		}
+		return "上下文满了，这一会话停在这里。不要在这个会话上继续。\n\n"
+				+ "这一轮接到的事：\n" + asked + "\n\n"
+				+ "停下来之前已经做到：\n" + done + "\n\n"
+				+ "记忆文件：" + logical + "\n"
+				+ "绝对路径：" + absolute + "\n\n"
+				+ "seg 目录下的 jsonl 是这一会话的原文。";
+	}
+
+	private static String userText(IssueTalk talk, long assistantSeq) {
+		ObjectNode user = message(talk, assistantSeq - 1);
+		if (user == null) {
+			return "";
+		}
+		return joined(user, "text");
+	}
+
+	private static String clip(String text, int limit) {
+		if (text == null) {
+			return "";
+		}
+		String stripped = text.strip();
+		if (stripped.length() <= limit) {
+			return stripped;
+		}
+		return stripped.substring(0, limit);
+	}
+
+	static boolean contextFull(String message) {
+		if (message == null || message.isBlank()) {
+			return false;
+		}
+		String lower = message.toLowerCase();
+		return lower.contains("context_length_exceeded")
+				|| lower.contains("context length")
+				|| lower.contains("maximum context length")
+				|| lower.contains("context window")
+				|| message.contains("超长")
+				|| message.contains("上下文长度")
+				|| message.contains("上下文已满");
 	}
 
 	private void appendText(IssueTalk talk, ObjectNode message, String kind, String delta) {
@@ -580,16 +753,64 @@ public final class ConversationBoard {
 		return node;
 	}
 
+	private List<Attachment> attachments(JsonNode request) {
+		List<Attachment> files = new ArrayList<>();
+		JsonNode listed = request.get("files");
+		if (listed == null || !listed.isArray()) {
+			return files;
+		}
+		for (JsonNode item : listed) {
+			if (item == null || item.isNull()) {
+				continue;
+			}
+			if (item.isObject()) {
+				String path = item.path("path").asString("").strip();
+				if (path.isEmpty()) {
+					path = item.path("url").asString("").strip();
+				}
+				if (path.isEmpty()) {
+					continue;
+				}
+				String name = item.path("name").asString("").strip();
+				files.add(new Attachment(path, name));
+			}
+			else {
+				String path = item.asString("").strip();
+				if (!path.isEmpty()) {
+					files.add(new Attachment(path, ""));
+				}
+			}
+		}
+		return files;
+	}
+
+	private static boolean remote(String path) {
+		return path.startsWith("https://") || path.startsWith("http://");
+	}
+
+	private record Attachment(String path, String name) {
+	}
+
 	private void addFile(ArrayNode parts, String path) {
+		addFile(parts, path, "");
+	}
+
+	private void addFile(ArrayNode parts, String path, String name) {
 		for (JsonNode part : parts) {
 			if ("file".equals(part.path("kind").asString("")) && path.equals(part.path("path").asString(""))) {
 				return;
 			}
 		}
-		String name = path;
-		int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-		if (slash >= 0 && slash < path.length() - 1) {
-			name = path.substring(slash + 1);
+		if (name == null || name.isBlank()) {
+			name = path;
+			int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+			if (slash >= 0 && slash < path.length() - 1) {
+				name = path.substring(slash + 1);
+			}
+			int query = name.indexOf('?');
+			if (query > 0) {
+				name = name.substring(0, query);
+			}
 		}
 		ObjectNode file = parts.addObject();
 		file.put("kind", "file");
@@ -664,6 +885,10 @@ public final class ConversationBoard {
 		copy.put("role", message.path("role").asString(""));
 		copy.put("status", message.path("status").asString(""));
 		copy.put("createdAt", message.path("createdAt").asLong());
+		String sessionId = message.path("sessionId").asString("").strip();
+		if (!sessionId.isEmpty()) {
+			copy.put("sessionId", sessionId);
+		}
 		copy.set("parts", message.get("parts").deepCopy());
 		return copy;
 	}
@@ -716,6 +941,7 @@ public final class ConversationBoard {
 			if (saved != null && saved.isObject()) {
 				String threadId = saved.path("threadId").asString("").strip();
 				talk.threadId = threadId.isEmpty() ? null : threadId;
+				readSessions(talk, saved.get("sessions"));
 				messages = saved.get("messages");
 			}
 			if (messages != null && messages.isArray()) {
@@ -737,6 +963,9 @@ public final class ConversationBoard {
 						talk.messages.add(message);
 					}
 				}
+				if (adoptLegacy(talk)) {
+					repair = true;
+				}
 				if (repair) {
 					save(talk);
 					talk.savedAt = System.currentTimeMillis();
@@ -753,7 +982,16 @@ public final class ConversationBoard {
 		Path file = store(talk);
 		Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
 		ObjectNode body = json.createObjectNode();
-		body.put("threadId", talk.threadId == null ? "" : talk.threadId);
+		WorkSession current = talk.sessions.isEmpty() ? null : current(talk);
+		body.put("threadId", current == null || current.threadId == null ? "" : current.threadId);
+		ArrayNode sessions = body.putArray("sessions");
+		for (WorkSession session : talk.sessions) {
+			ObjectNode item = sessions.addObject();
+			item.put("id", session.id);
+			item.put("threadId", session.threadId == null ? "" : session.threadId);
+			item.put("openedAt", session.openedAt);
+			item.put("current", session.current);
+		}
 		body.set("messages", talk.messages);
 		try {
 			Files.createDirectories(file.getParent());
@@ -763,6 +1001,107 @@ public final class ConversationBoard {
 		catch (IOException exception) {
 			System.out.println("会话记录没有写上 " + talk.issueNumber);
 		}
+	}
+
+	private void readSessions(IssueTalk talk, JsonNode stored) {
+		if (stored == null || !stored.isArray()) {
+			return;
+		}
+		for (JsonNode node : stored) {
+			String id = node.path("id").asString("").strip();
+			if (id.isEmpty()) {
+				continue;
+			}
+			WorkSession session = new WorkSession();
+			session.id = id;
+			String threadId = node.path("threadId").asString("").strip();
+			session.threadId = threadId.isEmpty() ? null : threadId;
+			session.openedAt = node.path("openedAt").asLong();
+			session.current = node.path("current").asBoolean(false);
+			talk.sessions.add(session);
+		}
+	}
+
+	private boolean adoptLegacy(IssueTalk talk) {
+		boolean created = false;
+		if (talk.sessions.isEmpty() && (talk.threadId != null || !talk.messages.isEmpty())) {
+			WorkSession session = new WorkSession();
+			session.id = "s1";
+			session.threadId = talk.threadId;
+			session.openedAt = talk.messages.isEmpty()
+					? System.currentTimeMillis()
+					: talk.messages.get(0).path("createdAt").asLong(System.currentTimeMillis());
+			session.current = true;
+			talk.sessions.add(session);
+			created = true;
+		}
+		if (talk.sessions.isEmpty()) {
+			return false;
+		}
+		String fallback = current(talk).id;
+		boolean stamped = false;
+		for (JsonNode node : talk.messages) {
+			if (node instanceof ObjectNode message && message.path("sessionId").asString("").isBlank()) {
+				message.put("sessionId", fallback);
+				stamped = true;
+			}
+		}
+		return created || stamped;
+	}
+
+	private boolean ensureCurrent(IssueTalk talk) {
+		if (!talk.sessions.isEmpty()) {
+			current(talk);
+			return false;
+		}
+		WorkSession session = new WorkSession();
+		session.id = "s1";
+		session.threadId = talk.threadId;
+		session.openedAt = System.currentTimeMillis();
+		session.current = true;
+		talk.sessions.add(session);
+		return true;
+	}
+
+	private static WorkSession current(IssueTalk talk) {
+		for (WorkSession session : talk.sessions) {
+			if (session.current && session.id != null && !session.id.isBlank()) {
+				return session;
+			}
+		}
+		WorkSession last = talk.sessions.get(talk.sessions.size() - 1);
+		last.current = true;
+		return last;
+	}
+
+	private static String nextSessionId(IssueTalk talk) {
+		int max = 0;
+		for (WorkSession session : talk.sessions) {
+			if (session.id != null && session.id.length() > 1 && session.id.charAt(0) == 's') {
+				try {
+					max = Math.max(max, Integer.parseInt(session.id.substring(1)));
+				}
+				catch (NumberFormatException ignored) {
+					// 非序号 id 不参与递增。
+				}
+			}
+		}
+		return "s" + (max + 1);
+	}
+
+	private ObjectNode sessionsPayload(IssueTalk talk, String opened) {
+		ObjectNode body = json.createObjectNode();
+		if (opened != null && !opened.isBlank()) {
+			body.put("id", opened);
+		}
+		ArrayNode list = body.putArray("sessions");
+		for (WorkSession session : talk.sessions) {
+			ObjectNode item = list.addObject();
+			item.put("id", session.id);
+			item.put("openedAt", session.openedAt);
+			item.put("current", session.current);
+		}
+		return body;
 	}
 
 	private Path store(IssueTalk talk) {
@@ -871,6 +1210,25 @@ public final class ConversationBoard {
 	public interface Runner {
 		void start(String threadId, String message, Path workspace, Map<String, String> gitlabEnv, RunSink sink,
 				AgentProfile profile);
+
+		default void start(String threadId, String message, Path workspace, Map<String, String> gitlabEnv, RunSink sink,
+				AgentProfile profile, List<URI> files) {
+			start(threadId, message, workspace, gitlabEnv, sink, profile);
+		}
+
+		default void cancel(String threadId) {
+		}
+	}
+
+	private static final class WorkSession {
+
+		private String id;
+
+		private String threadId;
+
+		private long openedAt;
+
+		private boolean current;
 	}
 
 	private static final class IssueTalk {
@@ -892,6 +1250,8 @@ public final class ConversationBoard {
 		private long savedAt;
 
 		private String threadId;
+
+		private final List<WorkSession> sessions = new ArrayList<>();
 
 		private IssueTalk(int issueNumber, String agentId, ArrayNode messages) {
 			this.issueNumber = issueNumber;

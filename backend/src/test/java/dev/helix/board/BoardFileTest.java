@@ -112,6 +112,85 @@ class BoardFileTest {
 	}
 
 	@Test
+	void debugEnvStaysOnTheTaskAndCanBeReplacedOrCleared() throws Exception {
+		String yaml = Files.readString(Path.of("src/test/resources/board/board.yaml"));
+		BoardFile before = BoardFile.parse(yaml);
+		assertThat(before.debugEnvOf(12)).isEmpty();
+		assertThat(before.taskOf(40)).isEqualTo(12);
+
+		String written = BoardFile.withDebugEnv(yaml, 12, "https://debug.example/app");
+		assertThat(written).startsWith("# 任务和 issue 的对应");
+		assertThat(written).contains("    children:\n      - 40\n");
+		BoardFile board = BoardFile.parse(written);
+		assertThat(board.debugEnvOf(12)).isEqualTo("https://debug.example/app");
+		assertThat(board.debugEnvOf(40)).isEqualTo("https://debug.example/app");
+		assertThat(board.childrenOf(12)).containsExactlyElementsOf(before.childrenOf(12));
+
+		String replaced = BoardFile.withDebugEnv(written, 12, "http://127.0.0.1:4173");
+		BoardFile updated = BoardFile.parse(replaced);
+		assertThat(updated.debugEnvOf(12)).isEqualTo("http://127.0.0.1:4173");
+		assertThat(updated.debugEnvOf(40)).isEqualTo("http://127.0.0.1:4173");
+		assertThat(replaced).contains("    children:\n      - 40\n");
+		assertThat(replaced).doesNotContain("https://debug.example/app");
+		assertThatThrownBy(() -> BoardFile.withDebugEnv(written, 40, "https://debug.example/child"))
+				.isInstanceOf(IllegalArgumentException.class);
+
+		String cleared = BoardFile.withDebugEnv(replaced, 12, "  ");
+		BoardFile empty = BoardFile.parse(cleared);
+		assertThat(empty.debugEnvOf(12)).isEmpty();
+		assertThat(empty.childrenOf(12)).containsExactlyElementsOf(before.childrenOf(12));
+		assertThat(cleared).doesNotContain("debug_env:");
+
+		assertThatThrownBy(() -> BoardFile.withDebugEnv(yaml, 12, "ftp://debug.example"))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> BoardFile.parse("""
+				version: 1
+				tasks:
+				  - main: 12
+				    debug_env: 12
+				""")).isInstanceOf(IllegalArgumentException.class);
+	}
+
+	@Test
+	void removingATaskKeepsTheOthers() {
+		String original = """
+				# 说明
+				version: 1
+				tasks:
+				  - main: 21
+				    children:
+				      - 22
+				      - 36
+				    edges:
+				      - from: 22
+				        to: 36
+				        needs_contract: false
+				  - main: 45
+				    author: "甲"
+				    children:
+				      - 46
+				""";
+		String kept = """
+				# 说明
+				version: 1
+				tasks:
+				  - main: 21
+				    children:
+				      - 22
+				""";
+		String next = BoardFile.without(original, 45);
+		BoardFile board = BoardFile.parse(next);
+		assertThat(next).startsWith("# 说明\n");
+		assertThat(board.mains()).containsExactly(21);
+		assertThat(board.childrenOf(21)).containsExactly(22, 36);
+		assertThat(board.edgesOf(21)).containsExactly(new BoardFile.Edge(22, 36, false, null));
+		assertThat(board.childrenOf(45)).isEmpty();
+		assertThat(board.isChild(46)).isFalse();
+		assertThat(BoardFile.without(kept, 99)).isEqualTo(kept);
+		assertThat(BoardFile.parse(BoardFile.without(kept, 21)).mains()).isEmpty();
+	}
+
+	@Test
 	void rejectsAnEdgeThatLeavesTheTask() {
 		assertThatThrownBy(() -> BoardFile.parse("""
 				version: 1

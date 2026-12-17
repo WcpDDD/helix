@@ -14,7 +14,8 @@
 .shell:has(.agent-page),
 .shell:has(.schedule-page),
 .shell:has(.release-page),
-.shell:has(.observe-page) {
+.shell:has(.observe-page),
+.shell:has(.docs-page) {
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -425,6 +426,47 @@
     margin-left: auto;
     justify-content: flex-end;
   }
+}
+
+.diagram {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  overflow: auto;
+}
+
+.diagram-view:empty {
+  display: none;
+}
+
+.diagram-view svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.diagram-error {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.diagram-src {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.diagram-src summary {
+  cursor: pointer;
+}
+
+.diagram-src pre {
+  margin: 8px 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
 }
 
 @media (max-width: 800px) {

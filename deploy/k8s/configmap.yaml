@@ -5,8 +5,9 @@ metadata:
   namespace: helix
 data:
   AGENTKIT_MODEL: glm-5.3
+  AGENTKIT_FAST_MODEL: glm-5.3-flash
   AGENTKIT_BASE_URL: http://litellm.litellm.svc.cluster.local:4000/v1
-  AGENTKIT_VL_MODEL: ""
+  AGENTKIT_VL_MODEL: glm-5.3-flash
   HELIX_S3_ENDPOINT: https://cos.ap-shanghai.myqcloud.com
   HELIX_S3_REGION: ap-shanghai
   HELIX_S3_BUCKET: ags-sandbox-1309122329
@@ -25,7 +26,7 @@ data:
   HELIX_WORKER_ROOT: /var/helix/workers
   HTTP_PROXY: http://clash.gitlab-runner.svc.cluster.local:7897
   HTTPS_PROXY: http://clash.gitlab-runner.svc.cluster.local:7897
-  NO_PROXY: .oalite.com,.svc,.cluster.local,localhost,127.0.0.1
+  NO_PROXY: ".oalite.com,.svc,.cluster.local,localhost,127.0.0.1,*.myqcloud.com,.myqcloud.com"
   TZ: Asia/Shanghai
   JAVA_TOOL_OPTIONS: -Duser.timezone=Asia/Shanghai
   JAVA_HOME: /opt/jdk-21

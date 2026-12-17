@@ -12,11 +12,31 @@ final class WecomRouter {
 
 	private final Ask asks;
 
+	private final Consumer<String> groups;
+
+	private final Memory memory;
+
 	WecomRouter(Ask asks) {
+		this(asks, chatId -> {
+		});
+	}
+
+	WecomRouter(Ask asks, Consumer<String> groups) {
+		this(asks, groups, (reqId, chatType, chatId, userId) -> {
+		});
+	}
+
+	WecomRouter(Ask asks, Consumer<String> groups, Memory memory) {
 		this.asks = asks;
+		this.groups = groups;
+		this.memory = memory;
 	}
 
 	void accept(WecomFrames.Frame frame, Consumer<String> send) {
+		memory.accept(frame.reqId(), frame.chatType(), frame.chatId(), frame.userId());
+		if ("group".equals(frame.chatType()) && frame.chatId() != null && !frame.chatId().isBlank()) {
+			groups.accept(frame.chatId().strip());
+		}
 		if ("aibot_msg_callback".equals(frame.cmd())) {
 			if (!fresh(frame.msgId())) {
 				return;
@@ -30,7 +50,7 @@ final class WecomRouter {
 				send.accept(WecomFrames.stream(frame.reqId(), streamId(), "说一下要查的事。", true));
 				return;
 			}
-			asks.accept(frame.reqId(), frame.userId(), question);
+			asks.accept(frame.reqId(), frame.userId(), frame.chatType(), frame.chatId(), frame.content());
 			return;
 		}
 		if ("aibot_event_callback".equals(frame.cmd()) && "enter_chat".equals(frame.eventType()) && fresh(frame.msgId())) {
@@ -62,7 +82,14 @@ final class WecomRouter {
 	@FunctionalInterface
 	interface Ask {
 
-		void accept(String reqId, String userId, String question);
+		void accept(String reqId, String userId, String chatType, String chatId, String said);
+
+	}
+
+	@FunctionalInterface
+	interface Memory {
+
+		void accept(String reqId, String chatType, String chatId, String userId);
 
 	}
 

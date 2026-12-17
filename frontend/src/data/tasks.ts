@@ -77,6 +77,7 @@ export interface Task {
   expectedEndAt: string
   finishedAt: string | null
   releaseOn?: string | null
+  debugEnv?: string | null
   issue: IssueInfo
   issues: TaskIssue[]
   edges: IssueEdge[]
@@ -85,6 +86,12 @@ export interface Task {
 export const stageFilters = ['全部', '提案', '实现', '上线', '已上线', '已关闭'] as const
 
 export type StageFilter = (typeof stageFilters)[number]
+
+export function debugEnvHref(value: string | null | undefined): string {
+  const url = value?.trim() ?? ''
+  if (url.startsWith('https://') || url.startsWith('http://')) return url
+  return ''
+}
 
 export function statusTone(status: TaskStatus): string {
   if (status === '已驳回' || status === '已关闭') return 'muted'

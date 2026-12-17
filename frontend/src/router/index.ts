@@ -52,6 +52,11 @@ const router = createRouter({
       component: () => import('../views/ObserveView.vue'),
     },
     {
+      path: '/docs',
+      name: 'docs',
+      component: () => import('../views/DocsView.vue'),
+    },
+    {
       path: '/workers',
       name: 'workers',
       component: () => import('../views/WorkerView.vue'),
@@ -70,6 +75,11 @@ const router = createRouter({
       path: '/schedule',
       name: 'schedule',
       component: () => import('../views/ScheduleView.vue'),
+    },
+    {
+      path: '/duties',
+      name: 'duties',
+      component: () => import('../views/DutyView.vue'),
     },
   ],
 })

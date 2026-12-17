@@ -55,7 +55,7 @@ public class McpController {
 			return ResponseEntity.badRequest().contentType(JSON)
 					.body("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"JSON 解析失败。\"}}");
 		}
-		JsonNode response = McpExchange.handle(request, intake::submit);
+		JsonNode response = McpExchange.handle(request, intake);
 		if (response == null) {
 			return ResponseEntity.accepted().build();
 		}
@@ -72,7 +72,7 @@ public class McpController {
 		return bearerMatches(properties.bearer(), authorization);
 	}
 
-	static boolean bearerMatches(String expected, String authorization) {
+	public static boolean bearerMatches(String expected, String authorization) {
 		if (expected == null || expected.isBlank()) {
 			return false;
 		}

@@ -5,6 +5,7 @@ import TaskCreate from '@/components/TaskCreate.vue'
 import TaskDetail from '@/components/TaskDetail.vue'
 import TaskGantt from '@/components/TaskGantt.vue'
 import TaskNext from '@/components/TaskNext.vue'
+import ManagerLoad from '@/components/ManagerLoad.vue'
 import OwnerEdit from '@/components/OwnerEdit.vue'
 import TaskPeople from '@/components/TaskPeople.vue'
 import { fetchTasks, scheduleRelease, transitionTask } from '@/api/client'
@@ -13,10 +14,10 @@ import { useSessionStore } from '@/stores/session'
 import { loadDirectory, rememberPeople } from '@/data/people'
 import { applyTask, editingOwnerId } from '@/data/statusDraft'
 import { taskTransitionKey } from '@/data/taskTransition'
-import { stageFilters, statusTone, type StageFilter, type Task, type TaskStage, type TaskStatus } from '@/data/tasks'
+import { debugEnvHref, stageFilters, statusTone, type StageFilter, type Task, type TaskStage, type TaskStatus } from '@/data/tasks'
 
-const taskViews = ['列表', '甘特', '我的'] as const
-type TaskView = (typeof taskViews)[number]
+const taskViewNames = ['列表', '甘特', '我的', '成员视图'] as const
+type TaskView = (typeof taskViewNames)[number]
 
 const route = useRoute()
 const router = useRouter()
@@ -37,6 +38,11 @@ const creating = ref(false)
 const savingCode = ref('')
 const releaseError = ref('')
 const maintainer = computed(() => projects.access === 'maintainer')
+const taskViews = computed(() => (maintainer.value ? taskViewNames : taskViewNames.filter((name) => name !== '成员视图')))
+
+watch(maintainer, (allowed) => {
+  if (!allowed && view.value === '成员视图') view.value = '列表'
+})
 
 const board = computed(() => tasks.value.map(applyTask))
 
@@ -57,6 +63,21 @@ watch(
   (task) => {
     if (typeof task !== 'string' || !task || route.params.code) return
     void router.replace({ name: 'tasks', params: { code: task } })
+  },
+  { immediate: true },
+)
+
+const codeNotice = ref('')
+
+watch(
+  () => [route.params.code, route.query.codeError] as const,
+  ([, error], [previousCode] = ['', '']) => {
+    if (route.params.code !== previousCode) codeNotice.value = ''
+    if (typeof error === 'string' && error) {
+      codeNotice.value = error
+      const { codeError, ...rest } = route.query
+      void router.replace({ query: rest })
+    }
   },
   { immediate: true },
 )
@@ -116,6 +137,26 @@ function open(task: Task) {
 
 function close() {
   void router.push('/tasks')
+}
+
+function removed(code: string) {
+  const visible = shownTasks.value
+  const source = visible.some((task) => task.code === code) ? visible : board.value
+  const index = source.findIndex((task) => task.code === code)
+  const next = index >= 0 ? source[index + 1] ?? source[index - 1] : undefined
+  tasks.value = tasks.value.filter((task) => task.code !== code)
+  if (next) {
+    void router.replace({ name: 'tasks', params: { code: next.code } })
+    return
+  }
+  void router.replace('/tasks')
+}
+
+function shipped(status: string, stage: string) {
+  const task = tasks.value.find((item) => item.code === selectedCode.value)
+  if (!task) return
+  task.status = status as TaskStatus
+  task.stage = stage as TaskStage
 }
 
 async function created(code: string) {
@@ -252,9 +293,10 @@ function rememberOwners(code: string, owners: string[]) {
     <p v-else-if="loadError" class="empty">{{ loadError }}</p>
     <p v-if="releaseError" class="empty">{{ releaseError }}</p>
 
-    <div v-if="ready && !loadError && shownTasks.length > 0" class="board" :class="{ split: selected }">
+    <div v-if="ready && !loadError && (shownTasks.length > 0 || view === '成员视图')" class="board" :class="{ split: selected, manage: view === '成员视图' }">
       <div class="pane">
-        <TaskGantt v-if="view === '甘特'" :tasks="shownTasks" :selected="selectedCode" :vertical="!!selected" @open="open" />
+        <ManagerLoad v-if="view === '成员视图'" :tasks="visibleTasks" :show-idle="filter === '全部'" :selected="selectedCode" @open="open" />
+        <TaskGantt v-else-if="view === '甘特'" :tasks="shownTasks" :selected="selectedCode" :vertical="!!selected" @open="open" />
         <template v-else>
           <div v-if="!selected" class="table-wrap">
       <table>
@@ -296,6 +338,14 @@ function rememberOwners(code: string, owners: string[]) {
             <td class="code">
               #{{ task.code }}
               <span v-if="(task.issues?.length ?? 0) > 0" class="issue-count">{{ task.issues?.length }} 张子 issue</span>
+              <a
+                v-if="debugEnvHref(task.debugEnv)"
+                class="debug-link"
+                :href="debugEnvHref(task.debugEnv)"
+                target="_blank"
+                rel="noreferrer"
+                @click.stop
+              >调试环境</a>
             </td>
             <td class="desc">{{ task.description }}</td>
             <td class="creator">
@@ -349,6 +399,14 @@ function rememberOwners(code: string, owners: string[]) {
           <span class="code">
             #{{ task.code }}
             <span v-if="(task.issues?.length ?? 0) > 0" class="issue-count">{{ task.issues?.length }} 张子 issue</span>
+            <a
+              v-if="debugEnvHref(task.debugEnv)"
+              class="debug-link"
+              :href="debugEnvHref(task.debugEnv)"
+              target="_blank"
+              rel="noreferrer"
+              @click.stop
+            >调试环境</a>
           </span>
           <span class="marks">
             <span class="state" :class="statusTone(task.status)">{{ task.status }}</span>
@@ -401,14 +459,18 @@ function rememberOwners(code: string, owners: string[]) {
         :key="selected.code"
         :task="selected"
         :can-edit-release="canSchedule(selected)"
+        :can-delete="maintainer"
+        :code-notice="codeNotice"
         @close="close"
+        @deleted="removed"
+        @shipped="shipped"
         @refresh="reloadBoard"
         @release="rememberRelease(selected.code, $event)"
         @owners="rememberOwners(selected.code, $event)"
       />
     </div>
 
-    <p v-if="ready && !loadError && shownTasks.length === 0" class="empty">{{ emptyText }}</p>
+    <p v-if="ready && !loadError && view !== '成员视图' && shownTasks.length === 0" class="empty">{{ emptyText }}</p>
     <TaskCreate v-if="creating" @close="creating = false" @created="created" />
   </main>
 </template>
@@ -535,6 +597,10 @@ h1 {
   grid-template-columns: 240px minmax(0, 1fr);
 }
 
+.board.split.manage {
+  grid-template-columns: minmax(320px, 460px) minmax(0, 1fr);
+}
+
 .pane {
   display: flex;
   flex-direction: column;
@@ -563,7 +629,8 @@ td .marks {
   justify-content: flex-start;
 }
 
-.issue-count {
+.issue-count,
+.debug-link {
   display: inline-block;
   margin-left: 6px;
   padding: 1px 6px;
@@ -572,6 +639,7 @@ td .marks {
   color: var(--accent);
   font-size: 12px;
   font-weight: 650;
+  text-decoration: none;
   white-space: nowrap;
 }
 

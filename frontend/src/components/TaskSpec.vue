@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import { fetchTaskSpec, type TaskSpecCheckout } from '@/api/client'
 import type { Task } from '@/data/tasks'
-import { renderMarkdown } from '@/markdown'
 
 const props = defineProps<{
   task: Task
@@ -19,7 +18,6 @@ const docEl = ref<HTMLElement | null>(null)
 
 const workspaceName = computed(() => props.workspace || '')
 const current = computed(() => checkout.value.files.find((file) => file.path === selectedPath.value) ?? checkout.value.files[0])
-const html = computed(() => (current.value ? renderMarkdown(current.value.markdown) : ''))
 
 watch(
   () => props.task.code,
@@ -92,7 +90,7 @@ function open(path: string) {
       </div>
 
       <div class="board">
-        <nav class="index" aria-label="openspec 文件">
+        <nav class="files" aria-label="openspec 文件">
           <button
             v-for="file in checkout.files"
             :key="file.path"
@@ -107,7 +105,7 @@ function open(path: string) {
 
         <article v-if="current" ref="docEl" class="doc">
           <p class="path">{{ current.path }}</p>
-          <div class="md" v-html="html" />
+          <div class="md" v-md="current.markdown" />
         </article>
       </div>
     </template>
@@ -122,7 +120,8 @@ function open(path: string) {
   gap: 14px;
   min-width: 0;
   min-height: 0;
-  height: 100%;
+  flex: 1;
+  overflow: hidden;
 }
 
 .clone {
@@ -218,9 +217,10 @@ li.done .mark {
   min-width: 0;
   min-height: 0;
   flex: 1;
+  overflow: hidden;
 }
 
-.index {
+.files {
   display: flex;
   flex: none;
   align-items: center;
@@ -234,11 +234,11 @@ li.done .mark {
   scrollbar-width: none;
 }
 
-.index::-webkit-scrollbar {
+.files::-webkit-scrollbar {
   display: none;
 }
 
-.index button {
+.files button {
   flex: none;
   padding: 6px 10px;
   border: 1px solid var(--line);
@@ -250,7 +250,7 @@ li.done .mark {
   white-space: nowrap;
 }
 
-.index button.on {
+.files button.on {
   border-color: var(--accent);
   background: #f3faf7;
 }
@@ -347,21 +347,26 @@ li.done .mark {
   .board {
     display: grid;
     grid-template-columns: minmax(180px, 280px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     gap: 22px;
-    align-items: start;
+    align-items: stretch;
     justify-items: stretch;
   }
 
-  .index {
+  .files {
+    flex: 1 1 auto;
     flex-direction: column;
     align-items: stretch;
+    align-self: stretch;
     justify-self: stretch;
     width: 100%;
+    height: 100%;
     min-height: 0;
-    overflow: visible;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
-  .index button {
+  .files button {
     border-radius: 10px;
     text-align: left;
     overflow: hidden;

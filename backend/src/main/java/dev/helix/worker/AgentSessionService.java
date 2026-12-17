@@ -9,9 +9,12 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
+import dev.helix.agentkit.HomeObjectStore;
 import dev.helix.board.AgentEntity;
 import dev.helix.board.AgentRepository;
 import dev.helix.board.AgentSkillEntity;
+import dev.helix.board.BoardFile;
+import dev.helix.board.WorkspaceBoard;
 import dev.helix.worker.SubtaskScheduler.AgentSessionView;
 import dev.helix.worker.WorkerRegistry.CallableWorker;
 
@@ -42,12 +45,18 @@ public class AgentSessionService {
 
 	private final dev.helix.auth.GitlabGitEnv git;
 
+	private final WorkspaceBoard boards;
+
+	private final HomeObjectStore objects;
+
+	private final WorkerIssueRead issueRead;
+
 	private final JsonMapper json = new JsonMapper();
 
 	public AgentSessionService(AgentSessionRepository sessions, WorkerRegistry registry, WorkerSessionClient workers,
 			WorkerConversationClient conversations, SubtaskScheduler scheduler, AgentRepository definitions,
 			dev.helix.board.AgentAudience audience, dev.helix.auth.LdapAccountService ldap,
-			dev.helix.auth.GitlabGitEnv git) {
+			dev.helix.auth.GitlabGitEnv git, WorkspaceBoard boards, HomeObjectStore objects, WorkerIssueRead issueRead) {
 		this.sessions = sessions;
 		this.registry = registry;
 		this.workers = workers;
@@ -57,6 +66,9 @@ public class AgentSessionService {
 		this.audience = audience;
 		this.ldap = ldap;
 		this.git = git;
+		this.boards = boards;
+		this.objects = objects;
+		this.issueRead = issueRead;
 	}
 
 	public AgentSessionView open(long projectId, int number) {
@@ -143,14 +155,19 @@ public class AgentSessionService {
 	}
 
 	public String dispatch(String workerId, int number, String agentKey, String body) {
-		String text = taskText(body);
 		long projectId = project(workerId, number);
 		AgentEntity agent = agent(projectId, agentKey);
+		String text = prepareTask(taskText(body), role(agent), debugEnv(projectId, number));
+		issueRead.assignment(workerId, number, role(agent), text);
 		String payload = profiled("{\"text\":\"" + escape(text) + "\"}", agent);
+		boolean fresh = newSession(body) && !managerSeat(agent);
 		AgentSessionEntity existing = stored(projectId, number, agent.getName()).orElse(null);
 		if (existing != null) {
 			CallableWorker worker = registry.live(existing.getWorkerId())
 					.orElseThrow(() -> new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "绑定的 Worker 不存活，会话已中断。"));
+			if (fresh) {
+				accepted(conversations.post(worker.address(), workPath(number, agent.getName()), "{}"), "新会话没有打开。");
+			}
 			return accepted(conversations.post(worker.address(), messagePath(number, agent.getName()), payload), "任务没有派出去。");
 		}
 		Map<String, Long> load = sessions.findAll().stream()
@@ -213,7 +230,26 @@ public class AgentSessionService {
 		return say(projectId, number, "", body);
 	}
 
+	public String workSessions(long projectId, int number, String agentName) {
+		return read(projectId, number, agentName, "/sessions/" + number + "/work-sessions" + query(agentName, null));
+	}
+
+	public String openWork(long projectId, int number, String agentName) {
+		if (agentName == null || agentName.isBlank()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "这条会话不能新开。");
+		}
+		AgentEntity agent = definitions.findWithSkillsByName(projectId, agentName).orElse(null);
+		String tag = agent == null || agent.getTag() == null ? "" : agent.getTag();
+		if ("manager".equals(agentName) || "manager".equals(tag)) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "manager 仍用原来的会话。");
+		}
+		CallableWorker worker = require(projectId, number, agentName);
+		return accepted(conversations.post(worker.address(),
+				"/sessions/" + number + "/work-sessions" + query(agentName, null), "{}"), "新会话没有打开。");
+	}
+
 	public String say(long projectId, int number, String agentName, String body) {
+		body = retainFiles(body);
 		CallableWorker worker = require(projectId, number, agentName);
 		AgentEntity agent = agentName == null || agentName.isBlank() ? null : definitions.findWithSkillsByName(projectId, agentName).orElse(null);
 		WorkerConversationClient.Exchange exchange = conversations.post(worker.address(),
@@ -267,6 +303,47 @@ public class AgentSessionService {
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "这张 issue 不在这个 worker 上。"));
 	}
 
+	static String prepareTask(String text, String role, String debugEnv) {
+		if (debugEnv != null && !debugEnv.isBlank()) {
+			return text;
+		}
+		if ("reviewer".equals(role) || "tester".equals(role)) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT, "调试环境还没有地址。先派 developer 搭建，并把地址写到调试环境接口。");
+		}
+		if (!"developer".equals(role)) {
+			return text;
+		}
+		return text + """
+
+				调试环境还没有地址。先搭建调试环境，再调用你工作说明里的调试环境接口把访问地址写上。写完重新读取这张 issue，debugEnv 必须是这个 http 或 https 地址。只写在评论里不算做完。地址写上之前，不要写方案，也不要实现。""";
+	}
+
+	private String debugEnv(long projectId, int number) {
+		try {
+			BoardFile board = boards.current(projectId);
+			return board == null ? "" : board.debugEnvOf(number);
+		}
+		catch (RuntimeException exception) {
+			return "";
+		}
+	}
+
+	private static String role(AgentEntity agent) {
+		String name = agent.getName() == null ? "" : agent.getName().strip();
+		String tag = agent.getTag() == null ? "" : agent.getTag().strip();
+		if (gateRole(name)) {
+			return name;
+		}
+		if (gateRole(tag)) {
+			return tag;
+		}
+		return name;
+	}
+
+	private static boolean gateRole(String value) {
+		return "developer".equals(value) || "reviewer".equals(value) || "tester".equals(value);
+	}
+
 	private AgentEntity agent(long projectId, String agentKey) {
 		if (agentKey == null || agentKey.isBlank()) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "没有这个 agent。");
@@ -275,6 +352,22 @@ public class AgentSessionService {
 		return definitions.findWithSkillsByName(projectId, key)
 				.or(() -> definitions.findWithSkillsByTag(projectId, key))
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "没有这个 agent。"));
+	}
+
+	private boolean newSession(String body) {
+		if (body == null || body.isBlank()) {
+			return false;
+		}
+		try {
+			return json.readTree(body).path("newSession").asBoolean(false);
+		}
+		catch (RuntimeException exception) {
+			return false;
+		}
+	}
+
+	private static boolean managerSeat(AgentEntity agent) {
+		return agent != null && ("manager".equals(agent.getName()) || "manager".equals(agent.getTag()));
 	}
 
 	private static String taskText(String body) {
@@ -320,6 +413,63 @@ public class AgentSessionService {
 		throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "要说一句让这个 agent 做的事。");
 	}
 
+	private String retainFiles(String body) {
+		if (body == null || body.isBlank() || objects == null) {
+			return body;
+		}
+		JsonNode parsed;
+		try {
+			parsed = json.readTree(body);
+		}
+		catch (RuntimeException exception) {
+			return body;
+		}
+		if (!(parsed instanceof ObjectNode object)) {
+			return body;
+		}
+		JsonNode listed = object.get("files");
+		if (listed == null || !listed.isArray()) {
+			return body;
+		}
+		ArrayNode kept = json.createArrayNode();
+		for (JsonNode item : listed) {
+			if (item == null || item.isNull()) {
+				continue;
+			}
+			if (item.isObject()) {
+				String path = item.path("path").asString("").strip();
+				if (path.isEmpty()) {
+					path = item.path("url").asString("").strip();
+				}
+				if (path.isEmpty()) {
+					continue;
+				}
+				String name = item.path("name").asString("").strip();
+				ObjectNode file = kept.addObject();
+				file.put("path", remote(path) ? objects.requireOwned(path) : path);
+				if (!name.isEmpty()) {
+					file.put("name", name);
+				}
+			}
+			else {
+				String path = item.asString("").strip();
+				if (path.isEmpty()) {
+					continue;
+				}
+				kept.add(remote(path) ? objects.requireOwned(path) : path);
+			}
+		}
+		object.set("files", kept);
+		if (object.path("text").asString("").isBlank() && !kept.isEmpty()) {
+			object.put("text", "请看这些附件。");
+		}
+		return json.writeValueAsString(object);
+	}
+
+	private static boolean remote(String path) {
+		return path.startsWith("https://") || path.startsWith("http://");
+	}
+
 	private String profiled(String body, AgentEntity agent) {
 		JsonNode parsed;
 		try {
@@ -352,6 +502,10 @@ public class AgentSessionService {
 
 	private static String messagePath(int number, String agentName) {
 		return "/sessions/" + number + "/messages?agent=" + encode(agentName);
+	}
+
+	private static String workPath(int number, String agentName) {
+		return "/sessions/" + number + "/work-sessions?agent=" + encode(agentName);
 	}
 
 	private static String encode(String value) {

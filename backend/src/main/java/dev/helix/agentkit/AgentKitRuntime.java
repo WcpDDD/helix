@@ -24,6 +24,7 @@ import io.agentkit.api.execution.ExecutionRejectedException;
 import io.agentkit.api.execution.Task;
 import io.agentkit.api.execution.TaskFile;
 import io.agentkit.api.execution.WorkspaceOpening;
+import io.agentkit.api.react.CompressionConfig;
 import io.agentkit.api.react.ReActConstructor;
 import io.agentkit.api.react.ToolFacade;
 import io.agentkit.api.session.SessionStorage;
@@ -50,15 +51,21 @@ public class AgentKitRuntime {
 
 	private static final Pattern THREAD_ID = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
+	private static final long COMPLETE_TIMEOUT = Duration.ofMinutes(30).toMillis();
+
 	private final AgentKitProperties properties;
 
 	private final SessionStorage memory;
 
 	private final Map<String, Bound> sessions = new ConcurrentHashMap<>();
 
+	private final Map<String, LiveRun> live = new ConcurrentHashMap<>();
+
 	private final Supplier<Store> attachments;
 
 	private final ToolFacade tools;
+
+	private final ModelPace pace;
 
 	private volatile ExternalAssets assets;
 
@@ -75,10 +82,16 @@ public class AgentKitRuntime {
 	}
 
 	public AgentKitRuntime(AgentKitProperties properties, Path memory, Supplier<Store> attachments, ToolFacade tools) {
+		this(properties, memory, attachments, tools, ModelPace.DEFAULT);
+	}
+
+	public AgentKitRuntime(AgentKitProperties properties, Path memory, Supplier<Store> attachments, ToolFacade tools,
+			ModelPace pace) {
 		this.properties = properties;
 		this.memory = SessionMemory.open(memory);
 		this.attachments = attachments == null ? () -> null : attachments;
 		this.tools = tools;
+		this.pace = pace == null ? ModelPace.DEFAULT : pace;
 	}
 
 	public RunResult execute(String systemPrompt, String callerId, String message, Path workspace) {
@@ -165,6 +178,25 @@ public class AgentKitRuntime {
 		}
 	}
 
+	public void cancel(String threadId) {
+		if (threadId == null || threadId.isBlank()) {
+			return;
+		}
+		LiveRun run = live.remove(threadId);
+		if (run == null) {
+			return;
+		}
+		try {
+			run.execution().cancel(run.caller(), threadId);
+		}
+		catch (RuntimeException ignored) {
+			// 这一轮已经结束时，取消没有对象。
+		}
+	}
+
+	private record LiveRun(io.agentkit.execution.facade.ExecutionFacade execution, Caller caller) {
+	}
+
 	private static void close(RunSink sink, String status, String detail) {
 		if (sink == null) {
 			return;
@@ -219,6 +251,7 @@ public class AgentKitRuntime {
 					taskFiles(files), null, null, enabled(skills), null, extra,
 					properties.turns(), null, null, opening));
 			watch(bound.execution(), caller, threadId, done, sink);
+			live.put(threadId, new LiveRun(bound.execution(), caller));
 			return new Started(threadId, done, bound.execution());
 		}
 		catch (ExecutionRejectedException exception) {
@@ -279,15 +312,8 @@ public class AgentKitRuntime {
 		String baseUrl = properties.baseUrl() == null || properties.baseUrl().isBlank()
 				? "https://api.openai.com/v1"
 				: properties.baseUrl().strip();
-		Map<String, String> models = new LinkedHashMap<>();
-		models.put(ConfiguredModels.MODEL, properties.model().strip());
-		models.put(ConfiguredModels.API_KEY, properties.apiKey().strip());
-		models.put(ConfiguredModels.BASE_URL, baseUrl);
-		if (properties.visionModel() != null && !properties.visionModel().isBlank()) {
-			models.put("AGENTKIT_VL_MODEL", properties.visionModel().strip());
-			models.put("AGENTKIT_VL_VISION", "true");
-			models.put("AGENTKIT_VL_FILE_TYPES", "png,jpeg,jpg,webp,gif");
-		}
+		String model = properties.modelFor(pace);
+		Map<String, String> models = modelEnv(model, properties.apiKey(), baseUrl, properties.visionModel());
 		ConfiguredModels.Plan plan = ConfiguredModels.plan(models, baseUrl, 8192, 65536);
 		List<LLMBackend> backends = new ArrayList<>();
 		for (ConfiguredModels.Endpoint endpoint : plan.front()) {
@@ -304,18 +330,40 @@ public class AgentKitRuntime {
 		Store store = attachments.get();
 		PublicUrlIssuer issuer = store instanceof PublicUrlIssuer signing ? signing : null;
 		ToolFacade face = tools != null ? tools
-				: ParseAttachmentTools.compose(llm, store, issuer, "files", () -> properties.model().strip());
+				: ParseAttachmentTools.compose(llm, store, issuer, "files", () -> model);
 		ReActConstructor constructor = new DefaultReActConstructor(llm, face, List.of());
 		DefaultSessionService service = new DefaultSessionService(
-				memory, constructor, properties.model().strip(), systemPrompt, properties.turns(),
-				new LocalFsEnvProvider(), assets().mounting(), new AssetInstalling());
+				memory, constructor, model, systemPrompt, properties.turns(),
+				new LocalFsEnvProvider(), assets().mounting(), new AssetInstalling(),
+				CompressionConfig.none());
 		return new Bound(systemPrompt, new ExecutionFacade(service), service);
+	}
+
+	static Map<String, String> modelEnv(String model, String apiKey, String baseUrl, String visionModel) {
+		Map<String, String> models = new LinkedHashMap<>();
+		String selected = model == null ? "" : model.strip();
+		models.put(ConfiguredModels.MODEL, selected);
+		models.put(ConfiguredModels.API_KEY, apiKey == null ? "" : apiKey.strip());
+		models.put(ConfiguredModels.BASE_URL, baseUrl);
+		String vision = visionModel == null ? "" : visionModel.strip();
+		if (vision.isEmpty()) {
+			return models;
+		}
+		if (vision.equals(selected)) {
+			models.put(ConfiguredModels.VISION, "true");
+			models.put(ConfiguredModels.FILE_TYPES, "png,jpeg,jpg,webp,gif");
+			return models;
+		}
+		models.put("AGENTKIT_VL_MODEL", vision);
+		models.put("AGENTKIT_VL_VISION", "true");
+		models.put("AGENTKIT_VL_FILE_TYPES", "png,jpeg,jpg,webp,gif");
+		return models;
 	}
 
 	private static StaticLLMConfigProvider provider(ConfiguredModels.Endpoint endpoint) {
 		return new StaticLLMConfigProvider(new OpenAICompatibleConfig(
 				"openai_compatible", endpoint.baseUrl(), endpoint.apiKey(), Set.copyOf(endpoint.models()),
-				0, 65536, 0, 0));
+				0, 65536, COMPLETE_TIMEOUT, 0));
 	}
 
 	private ExternalAssets assets() {

@@ -77,6 +77,42 @@ public class HomeObjectStore {
 		}
 	}
 
+	/** 把已经落盘的会话附件放到对象存储，返回对象键。签不出地址时返回空串。 */
+	public String publish(String key, Path file) {
+		if (key == null || key.isBlank() || file == null || !properties.ready() || !Files.isRegularFile(file)) {
+			return "";
+		}
+		try (InputStream in = Files.newInputStream(file)) {
+			open().put(IDENTITY, key, in);
+			return key;
+		}
+		catch (Exception exception) {
+			if (exception instanceof RuntimeException runtime) {
+				note(runtime);
+			}
+			return "";
+		}
+	}
+
+	/** 给对象键签一个几小时内能打开的地址。签不出时返回空串。 */
+	public String url(String key) {
+		if (key == null || key.isBlank() || !properties.ready()) {
+			return "";
+		}
+		try {
+			Store opened = open();
+			if (!(opened instanceof PublicUrlIssuer issuer)) {
+				return "";
+			}
+			URI uri = issuer.issue(IDENTITY, key, READABLE_FOR);
+			return owned(uri) ? uri.toString() : "";
+		}
+		catch (RuntimeException exception) {
+			note(exception);
+			return "";
+		}
+	}
+
 	public HomeAgentService.HomeFile upload(String name, byte[] body) {
 		if (body == null || body.length == 0) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "附件是空的。");
@@ -102,6 +138,23 @@ public class HomeObjectStore {
 		catch (RuntimeException exception) {
 			throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "附件没有传上去。");
 		}
+	}
+
+	public String requireOwned(String raw) {
+		if (raw == null || raw.isBlank()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "附件地址不对。");
+		}
+		URI uri;
+		try {
+			uri = URI.create(raw.strip());
+		}
+		catch (IllegalArgumentException exception) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "附件地址不对。");
+		}
+		if (!owned(uri)) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "附件地址不对。");
+		}
+		return uri.toString();
 	}
 
 	public boolean owned(URI url) {
@@ -294,8 +347,12 @@ public class HomeObjectStore {
 				try (OutputStream out = Files.newOutputStream(temporary)) {
 					value.transferTo(out);
 				}
-				join(client.putObject(PutObjectRequest.builder().bucket(bucket).key(physical).contentLength(Files.size(temporary)).build(),
-						AsyncRequestBody.fromFile(temporary)));
+				join(client.putObject(PutObjectRequest.builder()
+						.bucket(bucket)
+						.key(physical)
+						.contentLength(Files.size(temporary))
+						.contentType(contentType(key))
+						.build(), AsyncRequestBody.fromFile(temporary)));
 			}
 			catch (StoreIoException exception) {
 				throw exception;
@@ -422,6 +479,26 @@ public class HomeObjectStore {
 			String tenant = context == null || context.tenantId() == null || context.tenantId().isBlank() ? "_" : context.tenantId().strip();
 			requireKey(tenant);
 			return prefix.isEmpty() ? tenant + "/" : prefix + "/" + tenant + "/";
+		}
+
+		private static String contentType(String key) {
+			int dot = key.lastIndexOf('.');
+			String suffix = dot < 0 ? "" : key.substring(dot + 1).toLowerCase(Locale.ROOT);
+			return switch (suffix) {
+				case "jpg", "jpeg" -> "image/jpeg";
+				case "png" -> "image/png";
+				case "gif" -> "image/gif";
+				case "webp" -> "image/webp";
+				case "mp4" -> "video/mp4";
+				case "amr" -> "audio/amr";
+				case "pdf" -> "application/pdf";
+				case "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+				case "xls" -> "application/vnd.ms-excel";
+				case "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+				case "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+				case "txt" -> "text/plain";
+				default -> "application/octet-stream";
+			};
 		}
 
 		private static void requireKey(String key) {

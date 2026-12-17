@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 
 import com.sun.net.httpserver.HttpServer;
@@ -36,23 +37,123 @@ public final class WorkerProcess {
 		loadToolchain();
 		AgentKitRuntime runtime = new AgentKitRuntime(new AgentKitProperties(
 				null, setting("AGENTKIT_MODEL", ""), setting("AGENTKIT_BASE_URL", ""), setting("AGENTKIT_API_KEY", ""), null,
-				setting("AGENTKIT_VL_MODEL", "")),
+				setting("AGENTKIT_VL_MODEL", ""), setting("AGENTKIT_FAST_MODEL", "")),
 				root.resolve("agent-sessions"));
-		WorkerSessions sessions = new WorkerSessions(root, System.getenv(), (thread, message, workspace, gitlab, sink, profile) -> runtime.begin(
-				thread, instructions(profile.body(), issueOf(workspace), server, id), id, message, workspace, gitlab, sink,
-				"", profile.skills()));
+		WorkerSessions sessions = new WorkerSessions(root, System.getenv(), new WorkerSessions.SessionStarter() {
+			@Override
+			public void start(String thread, String message, Path workspace, java.util.Map<String, String> gitlab,
+					dev.helix.agentkit.AgentKitRuntime.RunSink sink, AgentProfile profile) {
+				start(thread, message, workspace, gitlab, sink, profile, List.of());
+			}
+
+			@Override
+			public void start(String thread, String message, Path workspace, java.util.Map<String, String> gitlab,
+					dev.helix.agentkit.AgentKitRuntime.RunSink sink, AgentProfile profile, List<URI> files) {
+				runtime.begin(thread, instructions(profile.body(), issueOf(workspace), server, id), id, message, workspace,
+						gitlab, sink, "", profile.skills(), files == null ? List.of() : files);
+			}
+
+			@Override
+			public void cancel(String thread) {
+				runtime.cancel(thread);
+			}
+		});
 		HttpServer http = HttpServer.create(new InetSocketAddress(setting("HELIX_WORKER_BIND", "127.0.0.1"), port), 0);
 		http.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
-		http.createContext("/", exchange -> WorkerGateway.handle(exchange, sessions));
+		CodeDesk desk = new CodeDesk(root);
+		String model = setting("AGENTKIT_MODEL", "");
+		DeskBoard chats = new DeskBoard(root, model, new DeskBoard.Runner() {
+			@Override
+			public void start(String thread, String message, Path workspace, dev.helix.agentkit.AgentKitRuntime.RunSink sink) {
+				start(thread, message, workspace, sink, List.of());
+			}
+
+			@Override
+			public void start(String thread, String message, Path workspace, dev.helix.agentkit.AgentKitRuntime.RunSink sink,
+					List<java.net.URI> files) {
+				int issue = issueOf(workspace);
+				String snapshot = DeskIssue.load(server, id, issue, workspace);
+				System.out.println("编辑器会话 issue " + issue + " 上下文 " + (snapshot == null || snapshot.isBlank() ? "没有拉到" : snapshot.length() + " 字"));
+				runtime.begin(thread, deskInstructions(issue, server, id, snapshot), id, message, workspace, Map.of(), sink,
+						files == null ? List.of() : files);
+			}
+
+			@Override
+			public void cancel(String thread) {
+				runtime.cancel(thread);
+			}
+		});
+		http.createContext("/", exchange -> WorkerGateway.handle(exchange, sessions, desk, chats));
 		http.start();
+		startCodeProxy(desk);
 		String address = advertised(setting("HELIX_WORKER_ADDRESS", ""), http.getAddress().getPort());
-		Runtime.getRuntime().addShutdownHook(new Thread(() -> http.stop(0)));
+		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+			http.stop(0);
+			desk.close();
+		}));
 		HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
 		System.out.println("worker " + id + " 监听 " + address);
+		boolean beat = !"0".equals(setting("HELIX_HEARTBEAT", "1"));
 		while (true) {
-			beat(client, server, id, name, address, sessions.running());
+			if (beat) {
+				beat(client, server, id, name, address, sessions.running());
+			}
 			Thread.sleep(BEAT);
 		}
+	}
+
+	static String deskInstructions(int issue, String server, String workerId, String snapshot) {
+		String host = deskOrigin(server);
+		String worker = workerId == null || workerId.isBlank() ? "worker-local" : workerId.strip();
+		String facts = snapshot == null || snapshot.isBlank()
+				? "这一轮没有拉到 issue 原文。先用下面的接口再拉一次，不要凭工作区文件或集群里看到的地址猜这张 issue。"
+				: snapshot.strip();
+		return """
+				你在 issue #%d 独享的工作区里，用户正在编辑器里和你对话。
+				工作目录就是这张 issue 的工作区，不要离开它。
+				按用户这一句做事。需要看文件就看，需要改文件就改。
+				不要改 issue 阶段，也不要调度其他角色。
+				环境里有什么、在哪、怎么用，读工作区根的 ENVIRONMENT.md。
+				调试环境地址只认下面这张 issue 的 debugEnv。空字符串表示还没有。评论、仓库、集群里看到的地址都不能代替它。
+				回答用用户使用的语言。做完后用简短的话说明改了什么。
+
+				# 这张 issue
+
+				当前 issue 是 #%d。下面是这一轮开始时拉到的原文。comments 从早到晚，末尾是最新。
+				要再拉一次、提交评论、写调试环境或规格，只用这些接口，范围只限这张 issue。
+
+				GET %s/api/workers/%s/issues/%d
+
+				返回 title、description、labels、comments、mrs 和 debugEnv。mrs 是描述里每个 MR 的实时状态。debugEnv 是调试环境的访问地址。
+
+				POST %s/api/workers/%s/issues/%d/comments
+				Content-Type: application/json
+
+				{"body":"评论正文"}
+
+				PUT %s/api/workers/%s/issues/%d/debug-env
+				Content-Type: application/json
+
+				{"url":"https://调试环境地址"}
+
+				PUT %s/api/workers/%s/issues/%d/spec
+				Content-Type: application/json
+
+				{"files":[{"path":"proposal.md","markdown":"# 规格正文"}]}
+
+				# 当前内容
+
+				%s
+				""".formatted(issue, issue, host, worker, issue, host, worker, issue, host, worker, issue, host, worker,
+				issue, facts);
+	}
+
+	static String deskOrigin(String server) {
+		String value = server == null || server.isBlank() ? "http://127.0.0.1:8080" : server.strip();
+		while (value.endsWith("/")) {
+			value = value.substring(0, value.length() - 1);
+		}
+		return value;
 	}
 
 	static String instructions(String agentBody, int issueNumber, String server, String workerId) {
@@ -179,6 +280,18 @@ public final class WorkerProcess {
 		}
 		body.append("]}");
 		return body.toString();
+	}
+
+	private static void startCodeProxy(CodeDesk desk) {
+		int port = Integer.parseInt(setting("HELIX_CODE_PORT", "8092"));
+		String bind = setting("HELIX_CODE_BIND", "0.0.0.0");
+		try {
+			new CodeProxy(desk, java.net.InetAddress.getByName(bind), port);
+			System.out.println("代码查看监听 " + port);
+		}
+		catch (Exception exception) {
+			System.out.println("代码查看没有起来，" + exception.getMessage());
+		}
 	}
 
 	private static void beat(HttpClient client, String server, String id, String name, String address,

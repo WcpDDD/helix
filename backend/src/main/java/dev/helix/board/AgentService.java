@@ -22,16 +22,20 @@ public class AgentService {
 
 	private final AgentAudience audience;
 
+	private final WorkspaceUpdateLog updates;
+
 	public AgentService(AgentRepository agents) {
-		this(agents, null, null, null);
+		this(agents, null, null, null, null);
 	}
 
 	@Autowired
-	public AgentService(AgentRepository agents, SampleAgents samples, ProjectWorkspaces workspaces, AgentAudience audience) {
+	public AgentService(AgentRepository agents, SampleAgents samples, ProjectWorkspaces workspaces, AgentAudience audience,
+			WorkspaceUpdateLog updates) {
 		this.agents = agents;
 		this.samples = samples;
 		this.workspaces = workspaces;
 		this.audience = audience;
+		this.updates = updates;
 	}
 
 	@Transactional(readOnly = true)
@@ -61,7 +65,7 @@ public class AgentService {
 	}
 
 	@Transactional
-	public AgentView create(ProjectEntity project, AgentDraft draft) {
+	public AgentView create(ProjectEntity project, AgentDraft draft, String triggeredBy) {
 		ready(project);
 		String name = name(draft == null ? null : draft.name());
 		if (agents.existsByProject_IdAndName(project.getId(), name)) {
@@ -75,11 +79,13 @@ public class AgentService {
 		agent.retag(tag);
 		agent.rescope(scope);
 		agent.replaceAccess(AgentAccess.access(draft.access()));
-		return view(agents.save(agent));
+		AgentView view = view(agents.save(agent));
+		published(project, name, "新建 agent " + name, triggeredBy);
+		return view;
 	}
 
 	@Transactional
-	public AgentView update(ProjectEntity project, String current, AgentDraft draft) {
+	public AgentView update(ProjectEntity project, String current, AgentDraft draft, String triggeredBy) {
 		ready(project);
 		AgentEntity agent = agents.findByProject_IdAndName(project.getId(), current)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
@@ -98,15 +104,29 @@ public class AgentService {
 		agent.rescope(scope);
 		agent.replaceAccess(AgentAccess.access(draft == null ? null : draft.access()));
 		agents.save(agent, previous);
+		published(project, name, "更新 agent " + name, triggeredBy);
 		return view(agent);
 	}
 
 	@Transactional
-	public void delete(ProjectEntity project, String name) {
+	public void delete(ProjectEntity project, String name, String triggeredBy) {
 		ready(project);
 		AgentEntity agent = agents.findByProject_IdAndName(project.getId(), name)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
 		agents.delete(agent);
+		published(project, agent.getName(), "删除 agent " + agent.getName(), triggeredBy);
+	}
+
+	/**
+	 * agent.md 落进检出之后，用内部令牌自动提交推送；结果进更新记录。
+	 */
+	private void published(ProjectEntity project, String name, String detail, String triggeredBy) {
+		if (updates != null) {
+			updates.note(project, "agent", "agents/" + name + "/agent.md", detail, triggeredBy, "", "", true, null);
+		}
+		if (workspaces != null) {
+			workspaces.pushSoon(project, triggeredBy, detail);
+		}
 	}
 
 	private void ready(ProjectEntity project) {

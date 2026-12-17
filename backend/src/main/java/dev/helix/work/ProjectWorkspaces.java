@@ -12,12 +12,16 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import dev.helix.auth.GitlabGitEnv;
+import dev.helix.auth.GitlabSessionCredential;
 import dev.helix.board.ProjectEntity;
+import dev.helix.board.WorkspaceUpdateLog;
 import dev.helix.config.HelixProperties;
 import dev.helix.gitlab.GitlabRepositoryClient;
 
@@ -41,11 +45,17 @@ public class ProjectWorkspaces {
 
 	private final HelixProperties properties;
 
+	private final GitlabSessionCredential credential;
+
+	private final WorkspaceUpdateLog updates;
+
 	private final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
 
 	private final ConcurrentHashMap<String, Push> pushes = new ConcurrentHashMap<>();
 
 	private final ConcurrentHashMap<String, String> failedTokens = new ConcurrentHashMap<>();
+
+	private final Set<String> pendingPushes = ConcurrentHashMap.newKeySet();
 
 	private final ExecutorService publisher = Executors.newSingleThreadExecutor(runnable -> {
 		Thread thread = new Thread(runnable, "helix-work-push");
@@ -56,14 +66,22 @@ public class ProjectWorkspaces {
 	private final ExecutorService sync;
 
 	@Autowired
-	public ProjectWorkspaces(HelixProperties properties, GitlabRepositoryClient gitlab) {
-		this(rootOf(properties), gitlab, properties);
+	public ProjectWorkspaces(HelixProperties properties, GitlabRepositoryClient gitlab, GitlabSessionCredential credential,
+			WorkspaceUpdateLog updates) {
+		this(rootOf(properties), gitlab, properties, credential, updates);
 	}
 
 	public ProjectWorkspaces(Path root, GitlabRepositoryClient gitlab, HelixProperties properties) {
+		this(root, gitlab, properties, null, null);
+	}
+
+	public ProjectWorkspaces(Path root, GitlabRepositoryClient gitlab, HelixProperties properties,
+			GitlabSessionCredential credential, WorkspaceUpdateLog updates) {
 		this.root = root.toAbsolutePath().normalize();
 		this.gitlab = gitlab;
 		this.properties = properties;
+		this.credential = credential;
+		this.updates = updates;
 		int parallel = properties == null || properties.workSyncParallel() == null || properties.workSyncParallel() < 1
 				? 2
 				: properties.workSyncParallel();
@@ -174,6 +192,10 @@ public class ProjectWorkspaces {
 				count(directory, "@{upstream}..HEAD"), count(directory, "HEAD..@{upstream}"), dirty(directory));
 	}
 
+	public String serverToken() {
+		return GitlabGitEnv.offline(properties, credential);
+	}
+
 	public void requestPull(ProjectEntity project, String token) {
 		Path directory = opened(project);
 		if (directory == null) {
@@ -184,12 +206,65 @@ public class ProjectWorkspaces {
 	}
 
 	public void requestPush(ProjectEntity project, String token) {
+		requestPush(project, token, "server", "");
+	}
+
+	public void requestPush(ProjectEntity project, String token, String triggeredBy, String detail) {
 		Path directory = opened(project);
 		if (directory == null) {
 			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "主分支还在准备。");
 		}
 		claim(directory.toString(), "pushing");
-		sync.execute(() -> pushNow(project, token));
+		sync.execute(() -> pushNow(project, token, triggeredBy, detail));
+	}
+
+	/**
+	 * server 自己改完 workspace 文件后调用：用内部令牌提交推送；正好有别的同步在跑就先挂起，
+	 * 等那一轮结束后自动补推一次。挂起的推送失败不会打断业务，只进更新记录。
+	 */
+	public void pushSoon(ProjectEntity project, String triggeredBy, String detail) {
+		Path directory = opened(project);
+		if (directory == null) {
+			return;
+		}
+		String key = directory.toString();
+		try {
+			claim(key, "pushing");
+		}
+		catch (ResponseStatusException busy) {
+			pendingPushes.add(key);
+			return;
+		}
+		sync.execute(() -> pushNow(project, serverToken(), triggeredBy, detail));
+	}
+
+	public String publishPaths(ProjectEntity project, List<String> paths, String detail, String triggeredBy) {
+		Path directory = opened(project);
+		if (directory == null) {
+			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "主分支还在准备。");
+		}
+		if (paths == null || paths.isEmpty()) {
+			return head(directory);
+		}
+		String branch = branchOf(directory);
+		try {
+			commitPaths(directory, paths, message(detail));
+			push(directory, serverToken());
+			synchronized (lock(directory.toString())) {
+				pushes.put(directory.toString(), Push.quiet());
+			}
+			String sha = head(directory);
+			note(project, "push", String.join(",", paths), triggeredBy, detail, branch(directory), sha, true, null);
+			return sha;
+		}
+		catch (RuntimeException exception) {
+			String message = reason(exception, "规格没有提交到 workspace。");
+			note(project, "push", String.join(",", paths), triggeredBy, detail, branch, "", false, message);
+			if (exception instanceof ResponseStatusException status) {
+				throw status;
+			}
+			throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, message);
+		}
 	}
 
 	private void cloneNow(ProjectEntity project, String token) {
@@ -274,29 +349,90 @@ public class ProjectWorkspaces {
 				pushes.put(key, new Push("ready", reason(exception, "拉取没有完成。"), "", List.of()));
 			}
 		}
+		finally {
+			followPending(project, directory);
+		}
 	}
 
 	public void pushNow(ProjectEntity project, String token) {
+		pushNow(project, token, "server", "");
+	}
+
+	public void pushNow(ProjectEntity project, String token, String triggeredBy, String detail) {
 		Path directory = directory(project);
 		String key = directory.toString();
 		if (!Files.isDirectory(directory.resolve(".git"))) {
 			return;
 		}
-		synchronized (lock(key)) {
-			pushes.put(key, new Push("pushing", "", "", List.of()));
-		}
+		String branch = branchOf(directory);
 		try {
-			commit(directory);
+			commit(directory, message(detail));
+			String current = branch(directory);
+			run(directory, token, "fetch", "--depth", "10", "origin", current);
+			int ahead = count(directory, "@{upstream}..HEAD");
+			int behind = count(directory, "HEAD..@{upstream}");
+			if (behind > 0) {
+				if (ahead > 0) {
+					run(directory, null, "rebase", "@{upstream}");
+				}
+				else {
+					run(directory, null, "merge", "--ff-only", "@{upstream}");
+				}
+			}
 			push(directory, token);
 			synchronized (lock(key)) {
 				pushes.put(key, Push.quiet());
 			}
+			note(project, "push", "", triggeredBy, detail, current, head(directory), true, null);
 		}
 		catch (RuntimeException exception) {
+			undoRebase(directory);
+			String message = reason(exception, "推送没有完成。");
 			synchronized (lock(key)) {
-				pushes.put(key, new Push("ready", reason(exception, "推送没有完成。"), "", List.of()));
+				pushes.put(key, new Push("ready", message, "", List.of()));
+			}
+			note(project, "push", "", triggeredBy, detail, branch, "", false, message);
+		}
+		finally {
+			followPending(project, directory);
+		}
+	}
+
+	private void followPending(ProjectEntity project, Path directory) {
+		if (!pendingPushes.remove(directory.toString()) || !dirty(directory)) {
+			return;
+		}
+		try {
+			claim(directory.toString(), "pushing");
+		}
+		catch (ResponseStatusException busy) {
+			pendingPushes.add(directory.toString());
+			return;
+		}
+		sync.execute(() -> pushNow(project, serverToken(), "server", "补上挂起的推送"));
+	}
+
+	private void note(ProjectEntity project, String operation, String target, String triggeredBy, String detail,
+			String branch, String commit, boolean ok, String error) {
+		if (updates != null) {
+			updates.note(project, operation, target, detail, triggeredBy, branch, commit, ok, error);
+		}
+	}
+
+	private void undoRebase(Path directory) {
+		if (Files.isDirectory(directory.resolve(".git/rebase-merge"))
+				|| Files.isDirectory(directory.resolve(".git/rebase-apply"))) {
+			try {
+				run(directory, null, "rebase", "--abort");
+			}
+			catch (RuntimeException exception) {
+				log.warn("挂起的 rebase 没有退干净：{}", exception.getMessage());
 			}
 		}
+	}
+
+	private static String message(String detail) {
+		return detail == null || detail.isBlank() ? "同步工作目录" : "同步工作目录：" + detail;
 	}
 
 	private static String reason(RuntimeException exception, String fallback) {
@@ -425,13 +561,27 @@ public class ProjectWorkspaces {
 		}
 	}
 
-	private void commit(Path directory) {
+	private void commit(Path directory, String message) {
 		if (!dirty(directory)) {
 			return;
 		}
 		run(directory, null, "add", "-A");
-		run(directory, null, "-c", "user.name=Helix", "-c", "user.email=helix@localhost", "commit", "-m",
-				"同步工作目录");
+		run(directory, null, "-c", "user.name=Helix", "-c", "user.email=helix@localhost", "commit", "-m", message);
+	}
+
+	private void commitPaths(Path directory, List<String> paths, String message) {
+		List<String> add = new ArrayList<>();
+		add.add("add");
+		add.add("--");
+		add.addAll(paths);
+		run(directory, null, add.toArray(String[]::new));
+		try {
+			git(directory, "diff", "--cached", "--quiet");
+			return;
+		}
+		catch (ResponseStatusException pending) {
+			run(directory, null, "-c", "user.name=Helix", "-c", "user.email=helix@localhost", "commit", "-m", message);
+		}
 	}
 
 	private void push(Path directory, String token) {

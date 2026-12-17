@@ -109,8 +109,10 @@ onUnmounted(() => {
         <RouterLink to="/members">成员</RouterLink>
         <RouterLink to="/agents">Agent</RouterLink>
         <RouterLink v-if="maintainer" to="/observe">观测</RouterLink>
+        <RouterLink v-if="maintainer" to="/docs">接口</RouterLink>
         <RouterLink to="/workers">Worker</RouterLink>
         <RouterLink to="/schedule">调度</RouterLink>
+        <RouterLink to="/duties">定时</RouterLink>
       </nav>
       <div v-if="session.user" class="bar-end">
         <div ref="switchEl" class="project-switch">

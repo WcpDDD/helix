@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { fetchObserveDetail, fetchObserveRuns, type ObserveDetail, type ObserveRun } from '@/api/client'
+import { fetchObserveDetail, fetchObserveRuns, stopObserveRun, type ObserveDetail, type ObserveRun } from '@/api/client'
 import { useProjectStore } from '@/stores/projects'
 
 const projects = useProjectStore()
@@ -12,6 +12,7 @@ const detail = ref<ObserveDetail | null>(null)
 const phase = ref<'loading' | 'ready' | 'error'>('loading')
 const error = ref('')
 const detailError = ref('')
+const stopping = ref('')
 const now = ref(Date.now())
 let listTimer = 0
 let clockTimer = 0
@@ -88,6 +89,23 @@ async function open(run: ObserveRun, replace: boolean) {
   }
 }
 
+async function stop(run: ObserveRun) {
+  if (!window.confirm('终止这个会话？')) return
+  stopping.value = keyOf(run)
+  try {
+    await stopObserveRun(run)
+    if (selectedKey.value === keyOf(run)) {
+      selectedKey.value = ''
+      detail.value = null
+    }
+    await load(false)
+  } catch (caught) {
+    detailError.value = caught instanceof Error ? caught.message : '会话没有终止。'
+  } finally {
+    stopping.value = ''
+  }
+}
+
 function placeOf(run: ObserveRun): string {
   if (run.place === 'server') return run.username ? `服务端 · ${run.username}` : '服务端'
   return `Worker · ${run.workerName || run.workerId}`
@@ -130,22 +148,27 @@ function toolLabel(status: string): string {
     <div v-else class="board">
       <section class="list" aria-label="正在运行">
         <p v-if="runs.length === 0" class="note">现在没有正在运行的 Agent。</p>
-        <button
+        <article
           v-for="run in runs"
           :key="keyOf(run)"
-          type="button"
           class="card"
           :class="{ on: keyOf(run) === selectedKey }"
-          @click="choose(run)"
         >
-          <header>
-            <strong>{{ run.title }}</strong>
-            <span class="pill">进行中</span>
-          </header>
-          <p class="place">{{ placeOf(run) }}</p>
-          <p class="activity">{{ run.activity }}</p>
-          <p v-if="elapsed(run.at)" class="when">已进行 {{ elapsed(run.at) }}</p>
-        </button>
+          <button type="button" class="pick" @click="choose(run)">
+            <header>
+              <strong>{{ run.title }}</strong>
+              <span class="pill">进行中</span>
+            </header>
+            <p class="place">{{ placeOf(run) }}</p>
+            <p class="activity">{{ run.activity }}</p>
+            <p v-if="elapsed(run.at)" class="when">已进行 {{ elapsed(run.at) }}</p>
+          </button>
+          <div class="actions">
+            <RouterLink v-if="run.issue" class="task" :to="{ name: 'tasks', params: { code: String(run.issue) } }">打开任务</RouterLink>
+            <RouterLink v-else class="task" to="/">打开首页</RouterLink>
+            <button type="button" class="stop" :disabled="stopping === keyOf(run)" @click="stop(run)">终止会话</button>
+          </div>
+        </article>
       </section>
       <section class="detail" aria-label="运行详情">
         <p v-if="!selected && !detail" class="note">点开一条正在运行的 Agent。</p>
@@ -155,7 +178,11 @@ function toolLabel(status: string): string {
               <h2>{{ detail?.title || selected?.title }}</h2>
               <p>{{ selected ? placeOf(selected) : detail?.workerName }} <span v-if="elapsed(runningSince)">· 已进行 {{ elapsed(runningSince) }}</span></p>
             </div>
-            <RouterLink v-if="(detail?.issue || selected?.issue)" class="task" :to="{ name: 'tasks', params: { code: String(detail?.issue || selected?.issue) } }">打开任务</RouterLink>
+            <div class="actions">
+              <RouterLink v-if="(detail?.issue || selected?.issue)" class="task" :to="{ name: 'tasks', params: { code: String(detail?.issue || selected?.issue) } }">打开任务</RouterLink>
+              <RouterLink v-else-if="selected?.place === 'server'" class="task" to="/">打开首页</RouterLink>
+              <button v-if="selected" type="button" class="stop" :disabled="stopping === keyOf(selected)" @click="stop(selected)">终止会话</button>
+            </div>
           </header>
           <p v-if="detailError" class="note">{{ detailError }}</p>
           <p v-else-if="!detail" class="note">正在读取这轮运行。</p>
@@ -240,7 +267,42 @@ function toolLabel(status: string): string {
   color: inherit;
   font: inherit;
   text-align: left;
+}
+
+.pick {
+  display: grid;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.stop {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #9a3b32;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.stop:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .card.on {

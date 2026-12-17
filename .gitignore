@@ -3,6 +3,10 @@
 *.iml
 backend/application-local.properties
 backend/helix.db
+backend/wecom-archive.db
+backend/wecom-archive.db-*
+backend/wecom-archive-days/
+backend/wecom-archive-files/
 backend/target/helix-test.db
 deploy/docker/dist/
 deploy/docker/helix.jar

@@ -2,6 +2,7 @@ package dev.helix.worker;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -23,7 +24,24 @@ public final class WorkerSessions {
 	private final WorkerSpec specs;
 
 	public WorkerSessions(Path root, Map<String, String> environment, SessionStarter starter) {
-		this.board = new ConversationBoard(root, environment, starter::start);
+		this.board = new ConversationBoard(root, environment, new ConversationBoard.Runner() {
+			@Override
+			public void start(String threadId, String message, Path workspace, Map<String, String> gitlabEnv, RunSink sink,
+					AgentProfile profile) {
+				starter.start(threadId, message, workspace, gitlabEnv, sink, profile, List.of());
+			}
+
+			@Override
+			public void start(String threadId, String message, Path workspace, Map<String, String> gitlabEnv, RunSink sink,
+					AgentProfile profile, List<URI> files) {
+				starter.start(threadId, message, workspace, gitlabEnv, sink, profile, files);
+			}
+
+			@Override
+			public void cancel(String threadId) {
+				starter.cancel(threadId);
+			}
+		});
 		this.specs = new WorkerSpec(root);
 	}
 
@@ -51,6 +69,15 @@ public final class WorkerSessions {
 		}
 	}
 
+	public Result stop(int issueNumber, String agentId) {
+		try {
+			return board.stop(issueNumber, agentId);
+		}
+		catch (RuntimeException exception) {
+			return new Result(503, detail("会话没有终止。"));
+		}
+	}
+
 	public Result send(int issueNumber, String body) {
 		return send(issueNumber, "", body);
 	}
@@ -61,6 +88,25 @@ public final class WorkerSessions {
 		}
 		catch (RuntimeException exception) {
 			String message = exception.getMessage() == null ? "消息没有送出去。" : exception.getMessage();
+			return new Result(503, detail(message));
+		}
+	}
+
+	public Result workSessions(int issueNumber, String agentId) {
+		try {
+			return board.workSessions(issueNumber, agentId);
+		}
+		catch (RuntimeException exception) {
+			return new Result(503, detail("会话没有读到。"));
+		}
+	}
+
+	public Result openWork(int issueNumber, String agentId) {
+		try {
+			return board.openWork(issueNumber, agentId);
+		}
+		catch (RuntimeException exception) {
+			String message = exception.getMessage() == null ? "新会话没有打开。" : exception.getMessage();
 			return new Result(503, detail(message));
 		}
 	}
@@ -97,6 +143,15 @@ public final class WorkerSessions {
 		}
 		catch (RuntimeException exception) {
 			return new Result(503, detail("规格没有读到。"));
+		}
+	}
+
+	public Result saveSpec(int issueNumber, String body) {
+		try {
+			return specs.write(issueNumber, body);
+		}
+		catch (RuntimeException exception) {
+			return new Result(503, detail("规格没有写上。"));
 		}
 	}
 
@@ -162,6 +217,14 @@ public final class WorkerSessions {
 	public interface SessionStarter {
 		void start(String threadId, String message, Path workspace, Map<String, String> gitlabEnv, RunSink sink,
 				AgentProfile profile);
+
+		default void start(String threadId, String message, Path workspace, Map<String, String> gitlabEnv, RunSink sink,
+				AgentProfile profile, List<URI> files) {
+			start(threadId, message, workspace, gitlabEnv, sink, profile);
+		}
+
+		default void cancel(String threadId) {
+		}
 	}
 
 	private static String detail(String message) {

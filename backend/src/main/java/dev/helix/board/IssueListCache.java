@@ -1,5 +1,7 @@
 package dev.helix.board;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,6 +79,31 @@ public class IssueListCache {
 			IssueHead next = new IssueHead(iid, current.title(), description, current.author(), current.assignee(), state,
 					List.copyOf(labels));
 			put(slot, next);
+		}
+	}
+
+	public void drop(long projectId, Collection<Integer> iids) {
+		if (iids == null || iids.isEmpty()) {
+			return;
+		}
+		Slot slot = slots.computeIfAbsent(projectId, id -> new Slot());
+		synchronized (slot) {
+			slot.generation.incrementAndGet();
+			for (Integer iid : iids) {
+				if (iid != null) {
+					slot.overlay.remove(iid);
+				}
+			}
+			if (slot.heads == null) {
+				return;
+			}
+			List<IssueHead> kept = new ArrayList<>();
+			for (IssueHead head : slot.heads) {
+				if (!iids.contains(head.iid())) {
+					kept.add(head);
+				}
+			}
+			slot.heads = List.copyOf(kept);
 		}
 	}
 

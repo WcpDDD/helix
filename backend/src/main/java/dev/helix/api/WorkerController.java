@@ -24,6 +24,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -87,6 +88,28 @@ public class WorkerController {
 			GitlabUser user = user(session);
 			return ResponseEntity.ok(agentSessions.create(currentProject.resolve(session).getId(), number, name,
 					user == null ? "" : user.username()));
+		}
+		catch (ResponseStatusException exception) {
+			return failure(exception);
+		}
+	}
+
+	@GetMapping("/issues/{number}/agents/{name}/work-sessions")
+	public ResponseEntity<?> workSessions(@PathVariable int number, @PathVariable String name, HttpSession session) {
+		try {
+			String body = agentSessions.workSessions(currentProject.resolve(session).getId(), number, name);
+			return json(body);
+		}
+		catch (ResponseStatusException exception) {
+			return failure(exception);
+		}
+	}
+
+	@PostMapping("/issues/{number}/agents/{name}/work-sessions")
+	public ResponseEntity<?> openWork(@PathVariable int number, @PathVariable String name, HttpSession session) {
+		try {
+			String body = agentSessions.openWork(currentProject.resolve(session).getId(), number, name);
+			return json(body);
 		}
 		catch (ResponseStatusException exception) {
 			return failure(exception);
@@ -262,6 +285,30 @@ public class WorkerController {
 		}
 	}
 
+	@PutMapping("/workers/{id}/issues/{number}/spec")
+	public ResponseEntity<?> spec(@PathVariable String id, @PathVariable int number, @RequestBody String body) {
+		try {
+			return json(issueRead.saveSpec(id, number, body));
+		}
+		catch (ResponseStatusException exception) {
+			return failure(exception);
+		}
+	}
+
+	@PutMapping("/workers/{id}/issues/{number}/debug-env")
+	public ResponseEntity<?> debugEnv(@PathVariable String id, @PathVariable int number,
+			@RequestBody DebugEnvRequest request) {
+		try {
+			if (request == null) {
+				throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "要给出调试环境地址。传空字符串就清掉。");
+			}
+			return json(issueRead.saveDebugEnv(id, number, request.url()));
+		}
+		catch (ResponseStatusException exception) {
+			return failure(exception);
+		}
+	}
+
 	@GetMapping("/workers/{id}/issues/{number}")
 	public ResponseEntity<?> issue(@PathVariable String id, @PathVariable int number) {
 		try {
@@ -369,6 +416,9 @@ public class WorkerController {
 	}
 
 	public record ScheduleRequest(String agent, String message) {
+	}
+
+	public record DebugEnvRequest(String url) {
 	}
 
 	private static java.io.OutputStream flushing(jakarta.servlet.http.HttpServletResponse response) throws java.io.IOException {

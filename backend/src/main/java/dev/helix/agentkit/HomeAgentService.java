@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -76,17 +77,22 @@ public class HomeAgentService {
 
 	private final Map<Key, Talk> open = new ConcurrentHashMap<>();
 
+	private static final AtomicLong OPEN_USERS = new AtomicLong();
+
 	public HomeAgentService(AgentKitProperties properties, ProjectWorkspaces workspaces,
 			HomeObjectStore objects, HomeSessionRepository sessions, PlatformTransactionManager transactions,
 			AgentRepository agents, ProjectRepository projects, SampleAgents samples, dev.helix.board.AgentAudience audience,
-			dev.helix.auth.LdapAccountService ldap, dev.helix.auth.GitlabGitEnv git) {
+			dev.helix.auth.LdapAccountService ldap, dev.helix.auth.GitlabGitEnv git, dev.helix.mcp.McpIntake helix,
+			dev.helix.wecom.WecomContext archive) {
 		Path base = Path.of(blank(properties.workspace()) ? System.getProperty("user.home") + "/helix-agents" : properties.workspace());
-		AgentKitRuntime hands = new AgentKitRuntime(properties, base.resolve("home-hands"), objects::openQuietly);
+		AgentKitRuntime hands = new AgentKitRuntime(properties, base.resolve("home-hands"), objects::openQuietly, null,
+				ModelPace.FAST);
 		this.audience = audience;
 		this.ldap = ldap;
 		this.git = git;
-		this.delegate = new HomeDelegate(agents, projects, workspaces, hands);
-		this.runtime = new AgentKitRuntime(properties, base.resolve("home"), () -> null, this.delegate.tools());
+		this.delegate = new HomeDelegate(agents, projects, workspaces, hands, helix, archive);
+		this.runtime = new AgentKitRuntime(properties, base.resolve("home"), () -> null, this.delegate.tools(),
+				ModelPace.FAST);
 		this.agents = agents;
 		this.samples = samples;
 		this.properties = properties;
@@ -132,6 +138,29 @@ public class HomeAgentService {
 			found.add(new ServerRun(sessionId, entry.getKey().userId(), username, messages));
 		}
 		return List.copyOf(found);
+	}
+
+	public boolean stop(long projectId, String sessionId) {
+		if (sessionId == null || sessionId.isBlank()) {
+			return false;
+		}
+		for (Map.Entry<Key, Talk> entry : open.entrySet()) {
+			if (entry.getKey().projectId() != projectId) {
+				continue;
+			}
+			Talk talk = entry.getValue();
+			String thread;
+			synchronized (talk) {
+				if (!sessionId.equals(talk.sessionId) || !talk.busy) {
+					continue;
+				}
+				thread = talk.threadId;
+				finish(talk, "failed", null, "这轮被终止了。");
+			}
+			runtime.cancel(thread);
+			return true;
+		}
+		return false;
 	}
 
 	public HomeView read(ProjectEntity project, GitlabUser user) {
@@ -220,6 +249,11 @@ public class HomeAgentService {
 	}
 
 	public HomeView say(ProjectEntity project, GitlabUser user, String text, List<HomeFile> files) {
+		return say(project, user, user, text, files);
+	}
+
+	public HomeView say(ProjectEntity project, GitlabUser session, GitlabUser actor, String text, List<HomeFile> files) {
+		GitlabUser who = actor == null ? session : actor;
 		Path workspace = opened(project);
 		if (!properties.ready()) {
 			throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "AGENTKIT_MODEL 和 AGENTKIT_API_KEY 还没配。");
@@ -234,7 +268,7 @@ public class HomeAgentService {
 		if (!attached.isEmpty()) {
 			prompt = prompt + "\n\n附件：\n" + addresses(attached);
 		}
-		Talk talk = talk(project, user);
+		Talk talk = talk(project, session);
 		String thread;
 		synchronized (talk) {
 			if (talk.busy) {
@@ -245,7 +279,7 @@ public class HomeAgentService {
 			talk.messages.add(new Line("assistant", "running", "", "", List.of(), List.of(), Instant.now().toString()));
 			thread = talk.threadId;
 			try {
-				save(project, user, talk);
+				save(project, session, talk);
 			}
 			catch (RuntimeException exception) {
 				talk.busy = false;
@@ -259,20 +293,56 @@ public class HomeAgentService {
 			urls.add(URI.create(file.url()));
 		}
 		try {
-			Prepared prepared = roster(project, user);
-			Map<String, String> userEnv = new java.util.LinkedHashMap<>(ldap.env(user.id()));
-			userEnv.putAll(git.forUser(user.id()));
+			Prepared prepared = roster(project, who);
+			Map<String, String> userEnv = new java.util.LinkedHashMap<>();
+			if (who.id() > 0) {
+				userEnv.putAll(ldap.env(who.id()));
+				userEnv.putAll(git.forUser(who.id()));
+			}
+			else {
+				userEnv.putAll(git.current());
+			}
 			delegate.permit(workspace, prepared.names());
+		delegate.bind(workspace, urls);
 			delegate.variables(workspace, userEnv);
-			delegate.caller(workspace, user.username());
-			runtime.begin(thread, prepared.text(), user.username(), prompt, workspace, userEnv, new Sink(project, user, talk), urls);
+			delegate.caller(workspace, who.username());
+			runtime.begin(thread, prepared.text(), who.username(), prompt, workspace, userEnv, new Sink(project, session, talk), urls);
 		}
 		catch (RuntimeException exception) {
 			finish(talk, "failed", null, exception.getMessage());
-			save(project, user, talk);
+			save(project, session, talk);
 			throw exception;
 		}
-		return view(project, user, talk);
+		return view(project, session, talk);
+	}
+
+	public void askOpen(ProjectEntity project, String sessionId, String text, AgentRuns.Sink sink) {
+		if (project == null) {
+			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "没有项目。");
+		}
+		if (sessionId == null || sessionId.isBlank()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "没有这个请求。");
+		}
+		long userId = OPEN_USERS.decrementAndGet();
+		GitlabUser user = new GitlabUser(userId, "openapi", "OpenAPI", "");
+		Talk talk = new Talk();
+		talk.sessionId = sessionId;
+		talk.openSink = sink;
+		open.put(new Key(userId, project.getId()), talk);
+		say(project, user, user, text, List.of());
+	}
+
+	public AgentRuns.AskView savedOpen(String id) {
+		String key = id == null ? "" : id.strip();
+		if (key.isEmpty()) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "没有这个请求。");
+		}
+		HomeSessionEntity entity = sessions.findById(key)
+				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "没有这个请求。"));
+		if (!"openapi".equals(entity.getUsername())) {
+			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "没有这个请求。");
+		}
+		return AgentRuns.fromSaved(entity.getId(), entity.getMessagesJson());
 	}
 
 	private Prepared roster(ProjectEntity project, GitlabUser user) {
@@ -288,8 +358,8 @@ public class HomeAgentService {
 		StringBuilder text = new StringBuilder();
 		text.append("你只负责把用户的请求委托给当前项目里的一个 agent。你没有读文件和执行命令的能力。\n");
 		text.append("必须调用 delegate。agent 只能填下面名单里的名字，task 写清要完成的事。拿到结果后，只把结果告诉用户。\n");
-		text.append("被委托的 agent 没有这段对话的记忆。context 要写它单独做完这件事需要的前情：用户原话、已经做过的事、失败原因和关键结果。不要只写「再试一下」。\n");
-		text.append("用户消息里的附件地址原样填进 uri。被委托的 agent 能识别图片。没有附件就留空。\n");
+		text.append("被委托的 agent 没有这段对话的记忆，也没有 wecom_archive。context 要写它单独做完这件事需要的前情：用户原话、已经做过的事、失败原因和关键结果。企微群消息还要写上那几条原文、发送人身份和桶。需要更早的记录时，先调用 wecom_archive，再把查到的原文写进 context。不要只写「再试一下」。\n");
+		text.append("消息里带的附件会跟着一起传给它，图片和文件都能打开。带了附件就不要填 uri；只有没带附件、用户又另指了一份时才填那份的地址。\n");
 		boolean fallback = visible.stream().anyMatch(agent -> "兜底答疑".equals(agent.getName()));
 		text.append(fallback ? "能对上专职 agent 就交给它，对不上就交给兜底答疑。\n" : "只能交给下面名单里的 agent。对不上就说明没有合适的 agent。\n");
 		text.append("可用 agent：\n");
@@ -534,37 +604,42 @@ public class HomeAgentService {
 	}
 
 	private void finish(Talk talk, String status, String text, String failure) {
+		String delivered = "";
+		List<AgentRuns.AskTool> tools = List.of();
+		boolean notify = false;
 		synchronized (talk) {
 			boolean running = talk.busy;
 			talk.busy = false;
-			if (talk.messages.isEmpty()) {
-				if (running) {
-					emit(talk, "done", Map.of("status", status));
-				}
-				return;
-			}
-			Line last = talk.messages.get(talk.messages.size() - 1);
-			if (!"assistant".equals(last.role)) {
-				if (running) {
-					emit(talk, "done", Map.of("status", status));
-				}
-				return;
-			}
-			if (!blank(text) && (blank(last.text) || text.length() >= last.text.length())) {
-				last.text = text;
-			}
-			if ("failed".equals(status) && blank(last.text) && !blank(failure)) {
-				last.text = failure;
-			}
-			last.status = status;
-			for (ToolLine tool : last.tools) {
-				if ("running".equals(tool.status)) {
-					tool.status = "failed".equals(status) ? "failed" : "done";
+			if (!talk.messages.isEmpty()) {
+				Line last = talk.messages.get(talk.messages.size() - 1);
+				if ("assistant".equals(last.role)) {
+					if (!blank(text) && (blank(last.text) || text.length() >= last.text.length())) {
+						last.text = text;
+					}
+					if ("failed".equals(status) && blank(last.text) && !blank(failure)) {
+						last.text = failure;
+					}
+					last.status = status;
+					for (ToolLine tool : last.tools) {
+						if ("running".equals(tool.status)) {
+							tool.status = "failed".equals(status) ? "failed" : "done";
+						}
+					}
+					delivered = last.text;
+					List<AgentRuns.AskTool> copied = new ArrayList<>();
+					for (ToolLine tool : last.tools) {
+						copied.add(new AgentRuns.AskTool(tool.name, tool.status));
+					}
+					tools = List.copyOf(copied);
 				}
 			}
 			if (running) {
+				notify = true;
 				emit(talk, "done", live(talk));
 			}
+		}
+		if (notify && talk.openSink != null) {
+			talk.openSink.finish(status, delivered, tools);
 		}
 	}
 
@@ -736,6 +811,8 @@ public class HomeAgentService {
 
 		private boolean busy;
 
+		private AgentRuns.Sink openSink;
+
 		private final List<Ear> ears = new ArrayList<>();
 
 		private List<HomeMessage> copy() {
@@ -848,6 +925,9 @@ public class HomeAgentService {
 								last.tools.add(tool);
 							}
 							emit(talk, "tool", Map.of("id", tool.id, "name", tool.name, "arguments", "", "observation", "", "status", "running"));
+							if (talk.openSink != null) {
+								talk.openSink.tool(tool.name, "running");
+							}
 						}
 					}
 				}
@@ -869,6 +949,9 @@ public class HomeAgentService {
 				if (chunk.text() != null && !chunk.text().isEmpty()) {
 					last.text = last.text + chunk.text();
 					emit(talk, "text", Map.of("text", chunk.text()));
+					if (talk.openSink != null) {
+						talk.openSink.text(chunk.text());
+					}
 				}
 			}
 		}

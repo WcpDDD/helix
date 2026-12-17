@@ -13,6 +13,7 @@ export RG=/usr/local/bin/rg
 export JQ=/usr/bin/jq
 export MYSQL=/usr/bin/mysql
 export KUBECTL=/usr/bin/kubectl
+export HELIX_CODE_SERVER=/usr/local/bin/code-server
 if [ -f /root/.kube/config ]; then
 	export KUBECONFIG=/root/.kube/config
 fi

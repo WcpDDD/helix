@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { fetchTasks, scheduleRelease, transitionTask } from '@/api/client'
-import { statusTone, type Task, type TaskStatus } from '@/data/tasks'
+import { deleteTask, fetchTasks, scheduleRelease, transitionTask } from '@/api/client'
+import { type Task, type TaskStatus } from '@/data/tasks'
 import { movesFor, stageFor, type Move } from '@/data/transitions'
 import { useProjectStore } from '@/stores/projects'
 
@@ -18,8 +18,27 @@ const draft = ref('')
 const saving = ref(false)
 const movingCode = ref('')
 const notice = ref('')
+const confirmDelete = ref(false)
+const deleting = ref(false)
+const openedDay = ref<string | null>(null)
+const shownLimit = 3
 
 const weekdays = ['一', '二', '三', '四', '五', '六', '日']
+const toneOf: Record<TaskStatus, string> = {
+  提案中: 'propose',
+  已驳回: 'reject',
+  实现中: 'build',
+  审阅中: 'review',
+  可上线: 'ready',
+  待上线池: 'pool',
+  已上线: 'live',
+  已关闭: 'closed',
+}
+const statusColors = (Object.keys(toneOf) as TaskStatus[]).map((status) => ({ status, tone: toneOf[status] }))
+
+function tone(status: TaskStatus): string {
+  return toneOf[status]
+}
 
 watch(
   () => projects.currentId,
@@ -42,11 +61,17 @@ async function load() {
   }
 }
 
-const planned = computed(() =>
-  tasks.value.filter((task) => task.status === '待上线池' || (task.status === '已上线' && task.releaseOn)),
-)
+const planned = computed(() => tasks.value.filter((task) => !!task.releaseOn))
 const unscheduled = computed(() => tasks.value.filter((task) => task.status === '待上线池' && !task.releaseOn))
 const picked = computed(() => tasks.value.find((task) => task.code === selected.value) ?? null)
+const dayTasks = computed(() =>
+  openedDay.value ? planned.value.filter((task) => task.releaseOn === openedDay.value) : null,
+)
+const dayTitle = computed(() => {
+  if (!openedDay.value) return ''
+  const [year, month, day] = openedDay.value.split('-')
+  return `${year}年${Number(month)}月${Number(day)}日`
+})
 const pickedMoves = computed(() => (picked.value ? statusMoves(picked.value) : []))
 const title = computed(() => `${cursor.value.getFullYear()}年${cursor.value.getMonth() + 1}月`)
 
@@ -79,10 +104,18 @@ const cells = computed(() => {
   })
 })
 
+function openDay(key: string) {
+  openedDay.value = key
+  selected.value = null
+  notice.value = ''
+  confirmDelete.value = false
+}
+
 function choose(task: Task) {
   selected.value = task.code
   draft.value = task.releaseOn ?? ''
   notice.value = ''
+  confirmDelete.value = false
   if (!task.releaseOn) return
   const date = new Date(`${task.releaseOn}T00:00:00`)
   if (!Number.isNaN(date.getTime())) cursor.value = new Date(date.getFullYear(), date.getMonth(), 1)
@@ -98,7 +131,7 @@ function thisMonth() {
 }
 
 function overdue(task: Task): boolean {
-  return task.status === '待上线池' && !!task.releaseOn && task.releaseOn < todayKey()
+  return task.status !== '已上线' && task.status !== '已关闭' && task.status !== '已驳回' && !!task.releaseOn && task.releaseOn < todayKey()
 }
 
 function statusMoves(task: Task): Move[] {
@@ -122,6 +155,29 @@ async function applyMove(task: Task, status: TaskStatus) {
     notice.value = '状态没有改成，请再试一次。'
   } finally {
     movingCode.value = ''
+  }
+}
+
+async function remove() {
+  const task = picked.value
+  if (!task || !maintainer.value || deleting.value || saving.value) return
+  if (!confirmDelete.value) {
+    confirmDelete.value = true
+    notice.value = ''
+    return
+  }
+  deleting.value = true
+  notice.value = ''
+  try {
+    await deleteTask(task.code)
+    tasks.value = tasks.value.filter((item) => item.code !== task.code)
+    selected.value = null
+    confirmDelete.value = false
+  } catch (caught) {
+    notice.value = caught instanceof Error ? caught.message : '任务没有删掉。'
+    confirmDelete.value = false
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -152,6 +208,12 @@ async function save() {
         <button type="button" @click="thisMonth">本月</button>
         <button type="button" @click="shift(1)">下个月</button>
       </div>
+      <ul class="legend" aria-label="状态颜色">
+        <li v-for="item in statusColors" :key="item.status">
+          <i :class="item.tone" />
+          {{ item.status }}
+        </li>
+      </ul>
     </header>
     <p v-if="phase === 'loading'" class="note">正在读取。</p>
     <p v-else-if="phase === 'error'" class="note">{{ error }}</p>
@@ -161,28 +223,47 @@ async function save() {
           <span v-for="name in weekdays" :key="name">{{ name }}</span>
         </div>
         <div class="grid">
-          <div v-for="cell in cells" :key="cell.key" class="day" :class="{ outside: cell.outside, today: cell.today }">
-            <span class="num">{{ cell.day }}</span>
-            <button
-              v-for="task in cell.tasks"
-              :key="task.code"
-              type="button"
-              class="chip"
-              :class="[statusTone(task.status), { on: selected === task.code, late: overdue(task) }]"
-              :title="`#${task.code} ${task.description}`"
-              @click="choose(task)"
-            >
-              <span>#{{ task.code }}</span>
-              {{ task.description }}
-            </button>
+          <div v-for="cell in cells" :key="cell.key" class="day" :class="{ outside: cell.outside, today: cell.today, chosen: openedDay === cell.key }">
+            <button type="button" class="num" @click="openDay(cell.key)">{{ cell.day }}</button>
+            <div class="previews">
+              <button
+                v-for="task in cell.tasks.slice(0, shownLimit)"
+                :key="task.code"
+                type="button"
+                class="chip"
+                :class="[tone(task.status), { on: selected === task.code, late: overdue(task) }]"
+                :title="`#${task.code} ${task.description}`"
+                @click="choose(task)"
+              >
+                <span>#{{ task.code }}</span>
+                {{ task.description }}
+              </button>
+            </div>
+            <button v-if="cell.tasks.length > shownLimit" type="button" class="more" :title="`还有 ${cell.tasks.length - shownLimit} 个`" @click="openDay(cell.key)">…</button>
           </div>
         </div>
       </section>
       <aside class="side">
+        <section v-if="dayTasks" class="card day-list">
+          <h2>{{ dayTitle }}</h2>
+          <p v-if="dayTasks.length === 0" class="note">这一天没有安排。</p>
+          <button
+            v-for="task in dayTasks"
+            :key="task.code"
+            type="button"
+            class="day-task"
+            :class="[tone(task.status), { on: selected === task.code, late: overdue(task) }]"
+            @click="choose(task)"
+          >
+            <span>#{{ task.code }}</span>
+            <span>{{ task.description }}</span>
+            <em>{{ task.status }}</em>
+          </button>
+        </section>
         <section v-if="picked" class="card">
           <p class="code">#{{ picked.code }}</p>
           <h2>{{ picked.description }}</h2>
-          <p class="state" :class="statusTone(picked.status)">{{ picked.status }}</p>
+          <p class="state" :class="tone(picked.status)">{{ picked.status }}</p>
           <label v-if="picked.status === '待上线池' && maintainer">
             发布日期
             <input v-model="draft" type="date" />
@@ -202,9 +283,13 @@ async function save() {
             </button>
           </div>
           <p v-if="notice" class="notice">{{ notice }}</p>
+          <p v-if="confirmDelete" class="notice">会从 GitLab 删掉这张任务{{ picked.issues.length ? '和它的子 issue' : '' }}，删掉后找不回来。</p>
           <div class="actions">
-            <button v-if="picked.status === '待上线池' && maintainer" type="button" class="go" :disabled="!draft || saving || movingCode === picked.code" @click="save">
+            <button v-if="picked.status === '待上线池' && maintainer" type="button" class="go" :disabled="!draft || saving || movingCode === picked.code || deleting" @click="save">
               {{ saving ? '保存中' : '保存日期' }}
+            </button>
+            <button v-if="maintainer" type="button" class="remove" :disabled="deleting || saving || movingCode === picked.code" @click="remove">
+              {{ deleting ? '删除中' : confirmDelete ? '确认删除' : '删除任务' }}
             </button>
             <RouterLink class="open" :to="{ name: 'tasks', params: { code: picked.code } }">打开任务</RouterLink>
           </div>
@@ -245,6 +330,7 @@ async function save() {
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -276,7 +362,8 @@ async function save() {
 
 .month button,
 .open,
-.go {
+.go,
+.remove {
   border: 0;
   border-radius: 999px;
   padding: 6px 12px;
@@ -286,12 +373,19 @@ async function save() {
   cursor: pointer;
 }
 
-.go {
+.go,
+.remove {
   background: var(--accent);
   color: white;
 }
 
-.go:disabled {
+.remove {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.go:disabled,
+.remove:disabled {
   cursor: not-allowed;
   opacity: 0.45;
 }
@@ -368,17 +462,84 @@ async function save() {
   background: color-mix(in srgb, var(--paper) 65%, transparent);
 }
 
-.day.today .num {
+.day.today .num,
+.day.chosen .num {
   background: var(--accent);
   color: white;
 }
 
+.day.chosen {
+  background: var(--accent-soft);
+}
+
 .num {
   width: fit-content;
+  border: 0;
   border-radius: 999px;
   padding: 0 6px;
+  background: transparent;
   color: var(--muted);
+  font: inherit;
   font-size: 12px;
+  cursor: pointer;
+}
+
+.previews {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.more {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 8px;
+  padding: 0 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.day-task {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: start;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.day-task span:first-child {
+  font-weight: 650;
+}
+
+.day-task span:nth-child(2) {
+  overflow-wrap: anywhere;
+}
+
+.day-task em {
+  font-style: normal;
+  font-size: 12px;
+}
+
+.day-task.on {
+  outline: 2px solid var(--accent);
 }
 
 .side {
@@ -389,17 +550,21 @@ async function save() {
   overflow: auto;
 }
 
+.side > .card {
+  flex: 0 0 auto;
+  min-height: auto;
+}
+
+.day-list {
+  max-height: min(420px, 52%);
+  overflow: auto;
+}
+
 .card {
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 14px;
-}
-
-.card:last-child {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
 }
 
 .card h2,
@@ -519,15 +684,73 @@ input {
   outline: 2px solid var(--accent);
 }
 
-.chip.wait,
-.chip.late {
+.chip.late,
+.day-task.late {
+  box-shadow: inset 3px 0 0 currentColor;
+}
+
+.chip.propose,
+.day-task.propose,
+.state.propose,
+.legend .propose {
+  background: #e7edff;
+  color: #2f4db5;
+}
+
+.chip.reject,
+.day-task.reject,
+.state.reject,
+.legend .reject {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.chip.build,
+.day-task.build,
+.state.build,
+.legend .build {
+  background: #f1e9ff;
+  color: #6436c5;
+}
+
+.chip.review,
+.day-task.review,
+.state.review,
+.legend .review {
+  background: #e5f5fb;
+  color: #0b6e99;
+}
+
+.chip.ready,
+.day-task.ready,
+.state.ready,
+.legend .ready {
+  background: #ffedd8;
+  color: #b45309;
+}
+
+.chip.pool,
+.day-task.pool,
+.state.pool,
+.legend .pool {
   background: var(--warn-soft);
   color: var(--warn);
 }
 
-.chip.done {
+.chip.live,
+.day-task.live,
+.state.live,
+.legend .live {
   background: #e7f6ee;
   color: #0b7a45;
+}
+
+.chip.closed,
+.day-task.closed,
+.state.closed,
+.legend .closed {
+  background: #eef1ef;
+  color: #5c655f;
 }
 
 .state {
@@ -539,14 +762,28 @@ input {
   font-size: 12px;
 }
 
-.state.wait {
-  background: var(--warn-soft);
-  color: var(--warn);
+.legend {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 12px;
 }
 
-.state.done {
-  background: #e7f6ee;
-  color: #0b7a45;
+.legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
 }
 
 .open {

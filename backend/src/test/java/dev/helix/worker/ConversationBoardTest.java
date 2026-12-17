@@ -199,6 +199,68 @@ class ConversationBoardTest {
 	}
 
 	@Test
+	void aNewWorkSessionStartsAFreshThreadAndKeepsTheOldOne() throws Exception {
+		List<String> threads = new ArrayList<>();
+		Path root = temp.resolve("workers");
+		Map<String, String> env = Map.of("HELIX_REPO", repo().toString());
+		ConversationBoard.Runner runner = (thread, message, workspace, gitlab, sink, profile) -> {
+			threads.add(thread);
+			sink.onEvent(new ExecutionEvent.RunEnded(ExecutionPhase.COMPLETED, message, null, null));
+		};
+		ConversationBoard board = new ConversationBoard(root, env, runner);
+
+		assertThat(board.send(21, "developer", "{\"text\":\"第一件\"}").status()).isEqualTo(200);
+		JsonNode opened = json.readTree(board.openWork(21, "developer").body());
+		assertThat(opened.path("sessions")).hasSize(2);
+		assertThat(opened.path("id").asString()).isEqualTo("s2");
+		assertThat(opened.toString()).doesNotContain("threadId");
+		JsonNode again = json.readTree(board.openWork(21, "developer").body());
+		assertThat(again.path("sessions")).hasSize(2);
+		assertThat(again.path("id").asString()).isEqualTo("s2");
+
+		assertThat(board.send(21, "developer", "{\"text\":\"第二件\"}").status()).isEqualTo(200);
+		assertThat(threads).hasSize(2);
+		assertThat(threads.get(1)).isNotBlank().isNotEqualTo(threads.get(0));
+
+		JsonNode page = json.readTree(board.list(21, "developer", null).body());
+		assertThat(page.path("messages")).hasSize(4);
+		assertThat(page.path("messages").get(0).path("sessionId").asString()).isEqualTo("s1");
+		assertThat(page.path("messages").get(1).path("sessionId").asString()).isEqualTo("s1");
+		assertThat(page.path("messages").get(2).path("sessionId").asString()).isEqualTo("s2");
+
+		assertThat(new ConversationBoard(root, env, runner).send(21, "developer", "{\"text\":\"还是第二件\"}").status()).isEqualTo(200);
+		assertThat(threads.get(2)).isEqualTo(threads.get(1));
+
+		assertThat(board.openWork(21, "manager").status()).isEqualTo(400);
+		assertThat(board.send(21, "manager", "{\"text\":\"调度\"}").status()).isEqualTo(200);
+		assertThat(board.send(21, "manager", "{\"text\":\"还是调度\"}").status()).isEqualTo(200);
+		assertThat(threads.get(4)).isEqualTo(threads.get(3));
+
+		Path legacy = root.resolve("conversations").resolve("issue-21").resolve("agent-reviewer.json");
+		Files.createDirectories(legacy.getParent());
+		Files.writeString(legacy, """
+				{"threadId":"legacy-thread","messages":[{"seq":1,"role":"user","status":"done","createdAt":1,"parts":[{"kind":"text","text":"旧的"}]}]}
+				""");
+		ConversationBoard migrated = new ConversationBoard(root, env, runner);
+		assertThat(json.readTree(migrated.list(21, "reviewer", null).body()).path("messages").get(0).path("sessionId").asString())
+				.isEqualTo("s1");
+		assertThat(migrated.send(21, "reviewer", "{\"text\":\"接着\"}").status()).isEqualTo(200);
+		assertThat(threads.get(5)).isEqualTo("legacy-thread");
+	}
+
+	@Test
+	void openingASessionWhileTheAgentIsBusyIsRejected() throws Exception {
+		Path root = temp.resolve("workers");
+		Map<String, String> env = Map.of("HELIX_REPO", repo().toString());
+		ConversationBoard[] holder = new ConversationBoard[1];
+		holder[0] = new ConversationBoard(root, env, (thread, message, workspace, gitlab, sink, profile) -> {
+			assertThat(holder[0].openWork(21, "developer").status()).isEqualTo(409);
+			sink.onEvent(new ExecutionEvent.RunEnded(ExecutionPhase.COMPLETED, message, null, null));
+		});
+		assertThat(holder[0].send(21, "developer", "{\"text\":\"卡住\"}").status()).isEqualTo(200);
+	}
+
+	@Test
 	void ldapUserEnvReachesTheAgentAndStaysOutOfTheTranscript() throws Exception {
 		Map<String, String> seen = new java.util.concurrent.ConcurrentHashMap<>();
 		Path root = temp.resolve("workers");
@@ -219,6 +281,87 @@ class ConversationBoardTest {
 	}
 
 	@Test
+	void stopEndsTheRunningTurnAndLeavesTheSession() throws Exception {
+		List<String> cancelled = new ArrayList<>();
+		ConversationBoard board = new ConversationBoard(temp.resolve("workers"), Map.of("HELIX_REPO", repo().toString()),
+				new ConversationBoard.Runner() {
+					@Override
+					public void start(String thread, String message, Path workspace, Map<String, String> env,
+							dev.helix.agentkit.AgentKitRuntime.RunSink sink, AgentProfile profile) {
+						// 这一轮保持进行中，等终止。
+					}
+
+					@Override
+					public void cancel(String threadId) {
+						cancelled.add(threadId);
+					}
+				});
+
+		assertThat(board.send(21, "developer", "{\"text\":\"先停在这里\"}").status()).isEqualTo(200);
+		assertThat(board.running()).hasSize(1);
+		assertThat(board.stop(21, "developer").status()).isEqualTo(200);
+		assertThat(cancelled).hasSize(1);
+		assertThat(board.running()).isEmpty();
+		JsonNode reply = json.readTree(board.content(21, "developer", 2).body());
+		assertThat(reply.path("status").asString()).isEqualTo("failed");
+		assertThat(reply.toString()).contains("这轮被终止了。");
+		assertThat(board.stop(21, "developer").status()).isEqualTo(409);
+		assertThat(json.readTree(board.workSessions(21, "developer").body()).path("sessions")).hasSize(1);
+	}
+
+	@Test
+	void contextFullStaysOnTheSameSessionForTheManagerToRead() throws Exception {
+		List<String> threads = new ArrayList<>();
+		Path root = temp.resolve("workers");
+		Map<String, String> env = Map.of("HELIX_REPO", repo().toString());
+		ConversationBoard board = new ConversationBoard(root, env, (thread, message, workspace, gitlab, sink, profile) -> {
+			threads.add(thread);
+			sink.onEvent(new ExecutionEvent.RunEnded(ExecutionPhase.FAILED, null,
+					"invalid request (400): context_length_exceeded", null));
+		});
+
+		assertThat(board.send(21, "developer", "{\"text\":\"修定时任务页的英文文案\"}").status()).isEqualTo(200);
+		assertThat(threads).hasSize(1);
+
+		JsonNode page = json.readTree(board.list(21, "developer", null).body());
+		assertThat(page.path("messages")).hasSize(2);
+		assertThat(page.path("messages").get(1).path("status").asString()).isEqualTo("failed");
+		String reply = json.readTree(board.content(21, "developer", 2).body()).toString();
+		assertThat(reply).contains("上下文满了")
+				.contains("这一轮接到的事")
+				.contains("修定时任务页的英文文案")
+				.contains(".agentkit/transcript/" + threads.get(0));
+		assertThat(json.readTree(board.workSessions(21, "developer").body()).path("sessions")).hasSize(1);
+	}
+
+	@Test
+	void aRemoteImageSkipsTheWorktreeAndReachesTheRun() throws Exception {
+		List<URI> seen = new ArrayList<>();
+		ConversationBoard board = new ConversationBoard(temp.resolve("workers"), Map.of("HELIX_REPO", repo().toString()),
+				new ConversationBoard.Runner() {
+					@Override
+					public void start(String thread, String message, Path workspace, Map<String, String> env,
+							dev.helix.agentkit.AgentKitRuntime.RunSink sink, AgentProfile profile) {
+						start(thread, message, workspace, env, sink, profile, List.of());
+					}
+
+					@Override
+					public void start(String thread, String message, Path workspace, Map<String, String> env,
+							dev.helix.agentkit.AgentKitRuntime.RunSink sink, AgentProfile profile, List<URI> files) {
+						seen.addAll(files);
+						sink.onEvent(new ExecutionEvent.RunEnded(ExecutionPhase.COMPLETED, message, null, null));
+					}
+				});
+
+		String url = "https://bucket.example.com/files/upload/picture.png";
+		String body = "{\"text\":\"看这张图\",\"files\":[{\"path\":\"" + url + "\",\"name\":\"图片.png\"}]}";
+		assertThat(board.send(21, body).status()).isEqualTo(200);
+		assertThat(seen).containsExactly(URI.create(url));
+		JsonNode user = json.readTree(board.content(21, 1).body());
+		assertThat(user.toString()).contains("图片.png").contains(url);
+	}
+
+	@Test
 	void gatewayListsAPage() throws Exception {
 		WorkerSessions sessions = new WorkerSessions(temp.resolve("workers"), Map.of("HELIX_REPO", repo().toString()),
 				(thread, message, workspace, env, sink, profile) -> sink.onEvent(
@@ -236,6 +379,12 @@ class ConversationBoardTest {
 			JsonNode page = json.readTree(response.body());
 			assertThat(page.path("messages")).hasSize(2);
 			assertThat(page.path("messages").get(0).path("preview").asString()).contains("看一下");
+			URI opened = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/sessions/21/work-sessions?agent=developer");
+			HttpResponse<String> created = HttpClient.newHttpClient().send(
+					HttpRequest.newBuilder(opened).POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+					HttpResponse.BodyHandlers.ofString());
+			assertThat(created.statusCode()).isEqualTo(200);
+			assertThat(json.readTree(created.body()).path("sessions").get(0).path("id").asString()).isEqualTo("s1");
 		}
 		finally {
 			server.stop(0);

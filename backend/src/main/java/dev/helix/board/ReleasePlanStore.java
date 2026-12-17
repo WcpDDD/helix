@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -24,29 +25,34 @@ public class ReleasePlanStore {
 
 	private static final Logger log = LoggerFactory.getLogger(ReleasePlanStore.class);
 
+	private static final String FILE = "release-plan.yaml";
+
 	private final ProjectWorkspaces workspaces;
+
+	private final WorkspaceUpdateLog updates;
 
 	private final ConcurrentMap<String, Object> locks = new ConcurrentHashMap<>();
 
-	public ReleasePlanStore(ProjectWorkspaces workspaces) {
+	public ReleasePlanStore(ProjectWorkspaces workspaces, WorkspaceUpdateLog updates) {
 		this.workspaces = workspaces;
+		this.updates = updates;
 	}
 
 	public Map<Integer, LocalDate> read(ProjectEntity project) {
-		Path file = file(project);
-		if (!Files.isRegularFile(file)) {
-			return Map.of();
-		}
 		try {
+			Path file = file(project);
+			if (!Files.isRegularFile(file)) {
+				return Map.of();
+			}
 			return Map.copyOf(ReleasePlanFile.parse(Files.readString(file)));
 		}
-		catch (IOException | IllegalArgumentException exception) {
+		catch (IOException | RuntimeException exception) {
 			log.warn("没有读到 {} 的发布计划: {}", project.getName(), exception.getMessage());
 			return Map.of();
 		}
 	}
 
-	public void save(ProjectEntity project, int issue, LocalDate date) {
+	public void save(ProjectEntity project, int issue, LocalDate date, String triggeredBy) {
 		if (issue <= 0 || date == null) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "发布日期不对。");
 		}
@@ -56,6 +62,34 @@ public class ReleasePlanStore {
 			dates.put(issue, date);
 			write(file, ReleasePlanFile.render(dates));
 		}
+		updates.note(project, "release-plan", FILE, "任务 #" + issue + " 安排在 " + date, triggeredBy, "", "", true,
+				null);
+		workspaces.pushSoon(project, triggeredBy, "发布计划 #" + issue);
+	}
+
+	public void forget(ProjectEntity project, Collection<Integer> issues, String triggeredBy) {
+		if (project == null || issues == null || issues.isEmpty()) {
+			return;
+		}
+		Path file = file(project);
+		boolean changed;
+		synchronized (lock(file)) {
+			Map<Integer, LocalDate> dates = new LinkedHashMap<>(load(file));
+			changed = false;
+			for (Integer issue : issues) {
+				if (issue != null && dates.remove(issue) != null) {
+					changed = true;
+				}
+			}
+			if (changed) {
+				write(file, ReleasePlanFile.render(dates));
+			}
+		}
+		if (!changed) {
+			return;
+		}
+		updates.note(project, "release-plan", FILE, "删掉任务的发布日期", triggeredBy, "", "", true, null);
+		workspaces.pushSoon(project, triggeredBy, "删掉发布计划");
 	}
 
 	private Map<Integer, LocalDate> load(Path file) {

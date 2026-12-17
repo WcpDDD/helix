@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { fetchSkillFile, fetchSkills, type SkillEntry, type SkillFile } from '@/api/client'
-import { renderMarkdown } from '@/markdown'
 import { useProjectStore } from '@/stores/projects'
 
 const projects = useProjectStore()
@@ -15,7 +14,6 @@ const notice = ref('')
 let retryTimer = 0
 
 const current = computed(() => skills.value.find((skill) => skill.path === selected.value) ?? null)
-const html = computed(() => (file.value ? renderMarkdown(skillBody(file.value.markdown)) : ''))
 
 watch(
   () => projects.currentId,
@@ -121,7 +119,7 @@ function skillBody(markdown: string): string {
       <p v-else-if="filePhase === 'error'" class="note">这份规范没有读到。</p>
       <article v-else-if="file" class="doc">
         <p class="path">{{ file.path }}</p>
-        <div class="md" v-html="html" />
+        <div class="md" v-md="skillBody(file.markdown)" />
       </article>
     </section>
   </div>

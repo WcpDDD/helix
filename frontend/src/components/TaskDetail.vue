@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { fetchIssueAgents, createIssueAgentSession, fetchAgentConversations, fetchAgentConversation, sendAgentConversation, fetchConversationFile, fetchIssueBody, fetchIssueNotes, fetchGoal, startGoal, stopGoal, confirmHitl, releaseHitl, scheduleRelease, type IssueAgent, type ConversationMessage, type ConversationPart, type IssueNote, type GoalStatus } from '@/api/client'
+import { fetchIssueAgents, createIssueAgentSession, fetchAgentConversations, fetchAgentConversation, fetchWorkSessions, openWorkSession, sendAgentConversation, fetchConversationFile, fetchIssueBody, fetchIssueNotes, fetchGoal, startGoal, stopGoal, confirmHitl, releaseHitl, scheduleRelease, deleteTask, markTaskShipped, uploadHomeFile, type HomeAgentFile, type IssueAgent, type ConversationMessage, type ConversationPart, type IssueNote, type GoalStatus } from '@/api/client'
+import { useProjectStore } from '@/stores/projects'
+import { clipboardFiles, namedPaste, picture } from '@/pasteFiles'
 import TaskNext from '@/components/TaskNext.vue'
 import VirtualThread from '@/components/VirtualThread.vue'
 import OwnerEdit from '@/components/OwnerEdit.vue'
 import TaskPeople from '@/components/TaskPeople.vue'
 import { agentTags } from '@/data/agentTags'
-import { renderMarkdown } from '@/markdown'
 import {
+  debugEnvHref,
   issueLayers,
   issueUnlocked,
   statusTone,
@@ -20,6 +22,8 @@ import {
 const props = defineProps<{
   task: Task
   canEditRelease?: boolean
+  canDelete?: boolean
+  codeNotice?: string
 }>()
 
 const emit = defineEmits<{
@@ -27,10 +31,74 @@ const emit = defineEmits<{
   refresh: []
   release: [date: string]
   owners: [owners: string[]]
+  deleted: [code: string]
+  shipped: [status: string, stage: string]
 }>()
+
+const projects = useProjectStore()
+const maintainer = computed(() => projects.access === 'maintainer')
+const canShip = computed(() => maintainer.value && props.task.status !== '已上线')
 
 const releaseSaving = ref(false)
 const releaseError = ref('')
+const confirmDelete = ref(false)
+const deleting = ref(false)
+const deleteError = ref('')
+const confirmShip = ref(false)
+const shipping = ref(false)
+const shipError = ref('')
+
+watch(
+  () => props.task.code,
+  () => {
+    confirmDelete.value = false
+    deleteError.value = ''
+    confirmShip.value = false
+    shipError.value = ''
+  },
+)
+
+async function shipTask() {
+  if (!canShip.value || shipping.value || deleting.value) return
+  if (!confirmShip.value) {
+    confirmShip.value = true
+    shipError.value = ''
+    return
+  }
+  shipping.value = true
+  shipError.value = ''
+  try {
+    const result = await markTaskShipped(props.task.code)
+    confirmShip.value = false
+    emit('shipped', result.status, result.stage)
+  } catch (error) {
+    shipError.value = error instanceof Error ? error.message : '没有标成已上线。'
+    confirmShip.value = false
+  } finally {
+    shipping.value = false
+  }
+}
+
+async function removeTask() {
+  if (!props.canDelete || deleting.value) return
+  if (!confirmDelete.value) {
+    confirmDelete.value = true
+    deleteError.value = ''
+    return
+  }
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    await deleteTask(props.task.code)
+    emit('deleted', props.task.code)
+  } catch (error) {
+    deleteError.value = error instanceof Error ? error.message : '任务没有删掉。'
+    confirmDelete.value = false
+  } finally {
+    deleting.value = false
+  }
+}
+const debugEnvUrl = computed(() => debugEnvHref(props.task.debugEnv))
 
 async function saveRelease(event: Event) {
   const input = event.target as HTMLInputElement
@@ -51,7 +119,14 @@ async function saveRelease(event: Event) {
   }
 }
 
-type ShownMessage = ConversationMessage & { agentId: string; agentName: string; agentTag: string }
+type ShownMessage = ConversationMessage & { agentId: string; agentName: string; agentTag: string; sessionId: string }
+type WorkSession = {
+  id: string
+  title: string
+  openedAt: number
+  state: 'running' | 'interrupted' | 'closed' | 'open'
+  current: boolean
+}
 type Relay = { fromName: string; fromTag: string }
 
 const pane = ref<'issue' | 'goal' | 'agent'>('issue')
@@ -63,11 +138,14 @@ const goalNote = ref('')
 const goalError = ref('')
 const goalBusy = ref(false)
 const hitlDraft = ref('')
+const hitlFiles = ref<HomeAgentFile[]>([])
+const hitlUploading = ref(false)
 const hitlBusy = ref(false)
 const hitlError = ref('')
 const hitlReason = ref('')
 const hitlCleared = ref(false)
 const hitlCollapsed = ref(false)
+const hitlFull = ref(false)
 let goalTimer = 0
 const showHitl = computed(() => props.task.hitl && !hitlCleared.value)
 const seats = ref<IssueAgent[]>([])
@@ -76,11 +154,16 @@ const sessionState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const creating = ref(false)
 const createError = ref('')
 const messages = ref<ShownMessage[]>([])
+const selectedSessionId = ref('')
+const storedSessions = ref<{ id: string; openedAt: number; current: boolean }[]>([])
+const openingSession = ref(false)
 const relayMessages = ref<ShownMessage[]>([])
 const hasMore = ref(false)
 const loadingOlder = ref(false)
 const threadState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const draft = ref('')
+const replyFiles = ref<HomeAgentFile[]>([])
+const replyUploading = ref(false)
 const sending = ref(false)
 const sendError = ref('')
 const threadEl = ref<{ el: HTMLElement | null } | null>(null)
@@ -192,6 +275,7 @@ async function loadRoster(number: string) {
 function selectAgent(id: 'group' | string) {
   if (focusAgent.value === id) return
   focusAgent.value = id
+  replyFiles.value = []
   void loadView(issueView.value.id)
 }
 
@@ -274,9 +358,9 @@ async function copyLocalAgentPrompt() {
 
 const issueBody = ref('')
 const issueBodyState = ref<'loading' | 'ready' | 'empty' | 'login' | 'error'>('loading')
-const issueBodyHtml = computed(() => (issueBody.value ? renderMarkdown(issueBody.value) : ''))
-const issueNotes = ref<Array<IssueNote & { html: string; time: string }>>([])
+const issueNotes = ref<Array<IssueNote & { time: string }>>([])
 const latestNote = computed(() => issueNotes.value[issueNotes.value.length - 1] ?? null)
+const hitlSource = computed(() => hitlReason.value || latestNote.value?.body || '')
 const issueNotesState = ref<'loading' | 'ready' | 'empty' | 'login' | 'error'>('loading')
 const notesExpanded = ref(false)
 const hiddenNotes = computed(() => (issueNotes.value.length > 3 ? issueNotes.value.slice(1, -1) : []))
@@ -313,13 +397,22 @@ async function loadHitlReason(code: string) {
 }
 
 async function submitHitl() {
+  if (hitlUploading.value) {
+    hitlError.value = '附件还在上传。'
+    return
+  }
   hitlBusy.value = true
   hitlError.value = ''
   try {
-    const status = await confirmHitl(props.task.code, hitlDraft.value.trim())
+    const status = await confirmHitl(
+      props.task.code,
+      hitlDraft.value.trim(),
+      hitlFiles.value.map((file) => ({ path: file.url, name: file.name })),
+    )
     applyGoal(status)
     hitlCleared.value = true
     hitlDraft.value = ''
+    hitlFiles.value = []
     emit('refresh')
   } catch (error) {
     hitlError.value = error instanceof Error ? error.message : '确认没有送出去'
@@ -348,7 +441,9 @@ watch(
   ([code, waiting]) => {
     hitlCleared.value = false
     hitlCollapsed.value = false
+    hitlFull.value = false
     hitlDraft.value = ''
+    hitlFiles.value = []
     hitlError.value = ''
     hitlReason.value = ''
     if (!waiting) return
@@ -482,7 +577,6 @@ watch(
         if (issueView.value.id !== requestId) return
         issueNotes.value = notes.map((note) => ({
           ...note,
-          html: renderMarkdown(note.body),
           time: commentTime(note.createdAt),
         }))
         issueNotesState.value = notes.length > 0 ? 'ready' : 'empty'
@@ -517,9 +611,8 @@ async function pollIssue() {
       issueBody.value = text
       issueBodyState.value = text ? 'ready' : 'empty'
     }
-    const mapped: Array<IssueNote & { html: string; time: string }> = notes.map((note) => ({
+    const mapped: Array<IssueNote & { time: string }> = notes.map((note) => ({
       ...note,
-      html: renderMarkdown(note.body),
       time: commentTime(note.createdAt),
     }))
     if (notesSignature(mapped) !== notesSignature(issueNotes.value)) issueNotes.value = mapped
@@ -543,7 +636,6 @@ async function refreshDetailData() {
       issueBodyState.value = text ? 'ready' : 'empty'
       issueNotes.value = notes.map((note) => ({
         ...note,
-        html: renderMarkdown(note.body),
         time: commentTime(note.createdAt),
       }))
       issueNotesState.value = notes.length > 0 ? 'ready' : 'empty'
@@ -636,10 +728,19 @@ function mrStateTone(state: string): string {
   return 'muted'
 }
 
+function foldHitl() {
+  hitlCollapsed.value = true
+  hitlFull.value = false
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
   if (fileView.value) {
     fileView.value = null
+    return
+  }
+  if (hitlFull.value) {
+    hitlFull.value = false
     return
   }
   if (sessionFull.value) {
@@ -668,6 +769,7 @@ async function loadGroup(number: string) {
     relayMessages.value = flat
     messages.value = flat
     hasMore.value = false
+    keepSession()
     threadState.value = 'ready'
     stickToBottom.value = true
     await nextTick()
@@ -691,10 +793,13 @@ async function loadThread(number: string, agentId: string, agentName: string) {
   try {
     const page = await fetchAgentConversations(number, agentId)
     if (request !== threadRequest) return
-    const full = await Promise.all(page.messages.map((item) => stamp(number, agentId, agentName, currentSeat.value?.tag ?? '', item.seq)))
+    storedSessions.value = []
+    const full = await Promise.all(page.messages.map((item) => stamp(number, agentId, agentName, currentSeat.value?.tag ?? '', item)))
     if (request !== threadRequest) return
     messages.value = full
     hasMore.value = page.hasMore
+    await loadWorkSessions(number, agentId)
+    keepSession()
     threadState.value = 'ready'
     stickToBottom.value = true
     await nextTick()
@@ -711,12 +816,13 @@ async function loadThread(number: string, agentId: string, agentName: string) {
 
 async function readPage(number: string, seat: IssueAgent, before?: number): Promise<ShownMessage[]> {
   const page = await fetchAgentConversations(number, seat.name, before)
-  return Promise.all(page.messages.map((item) => stamp(number, seat.name, seat.name, seat.tag, item.seq)))
+  return Promise.all(page.messages.map((item) => stamp(number, seat.name, seat.name, seat.tag, item)))
 }
 
-async function stamp(number: string, agentId: string, agentName: string, agentTag: string, seq: number): Promise<ShownMessage> {
-  const message = await fetchAgentConversation(number, agentId, seq)
-  return { ...message, parts: packParts(message.parts), agentId, agentName, agentTag }
+async function stamp(number: string, agentId: string, agentName: string, agentTag: string, item: { seq: number; sessionId?: string }): Promise<ShownMessage> {
+  const message = await fetchAgentConversation(number, agentId, item.seq)
+  const sessionId = (message.sessionId || item.sessionId || '').trim() || 'current'
+  return { ...message, parts: packParts(message.parts), agentId, agentName, agentTag, sessionId }
 }
 
 function packParts(parts: ConversationPart[] | undefined): ConversationPart[] {
@@ -839,10 +945,10 @@ function messageStamp(ms: number): string {
 }
 
 function showTimeNode(index: number): boolean {
-  const message = messages.value[index]
+  const message = visibleMessages.value[index]
   if (!message) return false
   if (index === 0) return true
-  return messageClock(message.createdAt) !== messageClock(messages.value[index - 1].createdAt)
+  return messageClock(message.createdAt) !== messageClock(visibleMessages.value[index - 1].createdAt)
 }
 
 function identity(message: ShownMessage): { mark: string; name: string; tag: string; toward: string } {
@@ -876,7 +982,149 @@ function threadNode(): HTMLElement | null {
 }
 
 function messageKey(message: ShownMessage) {
-  return `${message.agentId}-${message.seq}`
+  return `${message.agentId}-${message.sessionId}-${message.seq}`
+}
+
+function clip(text: string, limit: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (!flat) return '当前会话'
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat
+}
+
+const workSessions = computed((): WorkSession[] => {
+  if (focusAgent.value === 'group') return []
+  const groups = new Map<string, ShownMessage[]>()
+  for (const message of messages.value) {
+    if (message.agentId !== focusAgent.value) continue
+    const id = message.sessionId || 'current'
+    const list = groups.get(id) ?? []
+    list.push(message)
+    groups.set(id, list)
+  }
+  const known = storedSessions.value.length
+    ? storedSessions.value.map((item) => ({ id: item.id, openedAt: item.openedAt, current: item.current }))
+    : [...groups.keys()].map((id) => ({
+        id,
+        openedAt: groups.get(id)?.[0]?.createdAt ?? 0,
+        current: false,
+      }))
+  const sessions = known.map((item) => {
+    const ordered = [...(groups.get(item.id) ?? [])].sort(byTime)
+    const firstUser = ordered.find((message) => message.role === 'user')
+    const last = ordered[ordered.length - 1]
+    const state: WorkSession['state'] = !ordered.length
+      ? 'open'
+      : ordered.some((message) => message.role === 'assistant' && message.status === 'running')
+        ? 'running'
+        : last?.status === 'failed'
+          ? 'interrupted'
+          : 'closed'
+    return {
+      id: item.id,
+      title: firstUser ? clip(messageText(firstUser), 18) : '新会话',
+      openedAt: item.openedAt || ordered[0]?.createdAt || 0,
+      state,
+      current: item.current,
+    }
+  })
+  sessions.sort((left, right) => left.openedAt - right.openedAt)
+  if (!storedSessions.value.length && sessions.length) sessions[sessions.length - 1].current = true
+  return sessions
+})
+
+const canOpenWork = computed(() => {
+  const seat = currentSeat.value
+  if (!seat || focusAgent.value === 'group') return false
+  return seat.tag !== 'manager' && seat.name !== 'manager'
+})
+
+const visibleMessages = computed(() => {
+  if (focusAgent.value === 'group') return messages.value
+  const id = selectedSessionId.value
+  if (!id) return messages.value
+  return messages.value.filter((message) => (message.sessionId || 'current') === id)
+})
+
+const readingHistory = computed(() => {
+  if (focusAgent.value === 'group') return false
+  const current = workSessions.value.find((item) => item.current)
+  return !!current && selectedSessionId.value !== current.id
+})
+
+function keepSession() {
+  const list = workSessions.value
+  if (!list.length) {
+    selectedSessionId.value = ''
+    return
+  }
+  if (!list.some((item) => item.id === selectedSessionId.value)) {
+    selectedSessionId.value = (list.find((item) => item.current) ?? list[list.length - 1]).id
+  }
+}
+
+function openCurrentSession() {
+  const current = workSessions.value.find((item) => item.current)
+  if (current) selectedSessionId.value = current.id
+}
+
+async function loadWorkSessions(number: string, agentId: string) {
+  try {
+    storedSessions.value = await fetchWorkSessions(number, agentId)
+  } catch {
+    storedSessions.value = []
+  }
+}
+
+async function startWorkSession() {
+  const number = issueView.value.id
+  const agent = currentSeat.value
+  if (!number || !agent || !canOpenWork.value || openingSession.value) return
+  openingSession.value = true
+  sendError.value = ''
+  try {
+    await openWorkSession(number, agent.name)
+    await loadThread(number, agent.name, agent.name)
+    const opened = storedSessions.value.find((item) => item.current)
+    if (opened) selectedSessionId.value = opened.id
+  } catch (error) {
+    sendError.value = error instanceof Error ? error.message : '新会话没有打开。'
+  } finally {
+    openingSession.value = false
+  }
+}
+
+function sessionStateLabel(state: WorkSession['state']): string {
+  if (state === 'running') return '进行中'
+  if (state === 'interrupted') return '已中断'
+  if (state === 'open') return '未开始'
+  return '已结束'
+}
+
+function sessionTitle(message: ShownMessage): string {
+  const id = message.sessionId || 'current'
+  const ordered = messages.value
+    .filter((item) => item.agentId === message.agentId && (item.sessionId || 'current') === id)
+    .sort(byTime)
+  const firstUser = ordered.find((item) => item.role === 'user')
+  return clip(firstUser ? messageText(firstUser) : '', 18)
+}
+
+function showSessionTag(message: ShownMessage): boolean {
+  if (focusAgent.value !== 'group') return false
+  const ids = new Set(messages.value.filter((item) => item.agentId === message.agentId).map((item) => item.sessionId || 'current'))
+  return ids.size > 1
+}
+
+function sessionShift(index: number): boolean {
+  if (focusAgent.value !== 'group') return false
+  const message = visibleMessages.value[index]
+  if (!message) return false
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const previous = visibleMessages.value[cursor]
+    if (previous.agentId !== message.agentId) continue
+    return (previous.sessionId || 'current') !== (message.sessionId || 'current')
+  }
+  return false
 }
 
 async function loadOlder() {
@@ -892,7 +1140,7 @@ async function loadOlder() {
   try {
     const page = await fetchAgentConversations(number, seat.name, oldest.seq)
     if (request !== threadRequest) return
-    const full = await Promise.all(page.messages.map((item) => stamp(number, seat.name, seat.name, seat.tag, item.seq)))
+    const full = await Promise.all(page.messages.map((item) => stamp(number, seat.name, seat.name, seat.tag, item)))
     if (request !== threadRequest) return
     messages.value = [...full, ...messages.value]
     hasMore.value = page.hasMore
@@ -914,15 +1162,18 @@ function onThreadScroll(event: Event) {
 async function send() {
   const text = draft.value.trim()
   const seat = currentSeat.value
-  if (!text || sending.value || replying.value || !seat) return
+  const files = replyFiles.value.map((file) => ({ path: file.url, name: file.name }))
+  if (replyUploading.value || sending.value || replying.value || !seat || (!text && !files.length)) return
   const number = issueView.value.id
   sending.value = true
   sendError.value = ''
   try {
-    const sent = await sendAgentConversation(number, seat.name, text)
+    const sent = await sendAgentConversation(number, seat.name, text, files)
     draft.value = ''
-    const user = { ...sent.user, agentId: seat.name, agentName: seat.name, agentTag: seat.tag }
-    const assistant = { ...sent.assistant, agentId: seat.name, agentName: seat.name, agentTag: seat.tag }
+    replyFiles.value = []
+    const sessionId = workSessions.value.find((item) => item.current)?.id || selectedSessionId.value || 'current'
+    const user = { ...sent.user, agentId: seat.name, agentName: seat.name, agentTag: seat.tag, sessionId: sent.user.sessionId || sessionId }
+    const assistant = { ...sent.assistant, agentId: seat.name, agentName: seat.name, agentTag: seat.tag, sessionId: sent.assistant.sessionId || sessionId }
     messages.value = messages.value.filter((message) => message.agentId !== seat.name || (message.seq !== user.seq && message.seq !== assistant.seq))
     messages.value.push(user, assistant)
     stickToBottom.value = true
@@ -1001,6 +1252,7 @@ function watchStream(number: string, agentId: string, seq: number) {
         agentId,
         agentName: base.agentName,
         agentTag: base.agentTag,
+        sessionId: (data as ConversationMessage).sessionId || base.sessionId || 'current',
       }
       if (stickToBottom.value) void nextTick(scrollThreadToEnd)
       return
@@ -1049,7 +1301,7 @@ function watchStream(number: string, agentId: string, seq: number) {
         if (timer) window.clearTimeout(timer)
         timer = 0
         streamTimers.delete(key)
-        messages.value[index] = { ...fresh, parts: packParts(fresh.parts), agentId, agentName: base.agentName, agentTag: base.agentTag }
+        messages.value[index] = { ...fresh, parts: packParts(fresh.parts), agentId, agentName: base.agentName, agentTag: base.agentTag, sessionId: fresh.sessionId || base.sessionId || 'current' }
       }
       if (fresh.status !== 'running') {
         source.close()
@@ -1088,6 +1340,66 @@ function scrollThreadToEnd() {
   const el = threadNode()
   if (!el) return
   el.scrollTop = el.scrollHeight
+}
+
+function remotePath(path: string | undefined) {
+  return !!path && /^https?:\/\//i.test(path)
+}
+
+async function uploadChosen(chosen: File[], target: 'hitl' | 'reply') {
+  const batch = chosen.filter((file) => file.size > 0).map(namedPaste)
+  if (!batch.length) return
+  const busy = target === 'hitl' ? hitlUploading : replyUploading
+  const list = target === 'hitl' ? hitlFiles : replyFiles
+  const error = target === 'hitl' ? hitlError : sendError
+  busy.value = true
+  error.value = ''
+  try {
+    for (const file of batch) {
+      list.value = [...list.value, await uploadHomeFile(file)]
+    }
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : '附件没有传上去。'
+  } finally {
+    busy.value = false
+  }
+}
+
+function onHitlPaste(event: ClipboardEvent) {
+  const chosen = clipboardFiles(event.clipboardData)
+  if (!chosen.length) return
+  event.preventDefault()
+  void uploadChosen(chosen, 'hitl')
+}
+
+function onHitlDrop(event: DragEvent) {
+  void uploadChosen(Array.from(event.dataTransfer?.files ?? []), 'hitl')
+}
+
+function onReplyPaste(event: ClipboardEvent) {
+  const chosen = clipboardFiles(event.clipboardData)
+  if (!chosen.length) return
+  event.preventDefault()
+  void uploadChosen(chosen, 'reply')
+}
+
+function onReplyDrop(event: DragEvent) {
+  void uploadChosen(Array.from(event.dataTransfer?.files ?? []), 'reply')
+}
+
+async function pickFiles(event: Event, target: 'hitl' | 'reply') {
+  const input = event.target as HTMLInputElement
+  const chosen = Array.from(input.files ?? [])
+  input.value = ''
+  await uploadChosen(chosen, target)
+}
+
+function removeHitlFile(url: string) {
+  hitlFiles.value = hitlFiles.value.filter((file) => file.url !== url)
+}
+
+function removeReplyFile(url: string) {
+  replyFiles.value = replyFiles.value.filter((file) => file.url !== url)
 }
 
 async function openAttachment(path: string | undefined, agentId: string) {
@@ -1136,7 +1448,16 @@ onUnmounted(() => {
         <button type="button" class="refresh-detail" :disabled="detailRefreshing" @click="refreshDetailData">
           {{ detailRefreshing ? '刷新中…' : '刷新' }}
         </button>
+        <button v-if="canShip" type="button" class="ship-task" :disabled="shipping || deleting" @click="shipTask">
+          {{ shipping ? '标记中' : confirmShip ? '确认已上线' : '已上线' }}
+        </button>
+        <button v-if="canDelete" type="button" class="delete-task" :disabled="deleting || shipping" @click="removeTask">
+          {{ deleting ? '删除中' : confirmDelete ? '确认删除' : '删除任务' }}
+        </button>
       </div>
+      <p v-if="shipError" class="release-error">{{ shipError }}</p>
+      <p v-if="confirmDelete" class="delete-note">会从 GitLab 删掉这张任务{{ hasChildren ? '和它的子 issue' : '' }}，删掉后找不回来。</p>
+      <p v-if="deleteError" class="release-error">{{ deleteError }}</p>
       <h2 id="task-detail-title">{{ task.description }}</h2>
       <span class="state" :class="statusTone(task.status)">{{ task.status }}</span>
       <label v-if="canEditRelease" class="release-edit">
@@ -1147,6 +1468,11 @@ onUnmounted(() => {
       <p v-if="releaseError" class="release-error">{{ releaseError }}</p>
       <TaskPeople part="creator" labeled :creator="task.issue.author" />
       <OwnerEdit labeled :code="task.code" :owners="task.owners ?? []" @saved="emit('owners', $event)" />
+      <p class="debug-env">
+        <span>调试环境</span>
+        <a v-if="debugEnvUrl" :href="debugEnvUrl" target="_blank" rel="noreferrer">{{ debugEnvUrl }}</a>
+        <span v-else class="empty">还没有调试环境。</span>
+      </p>
       <nav v-if="hasChildren" class="lane" aria-label="主 issue 和实现顺序">
         <button
           type="button"
@@ -1195,7 +1521,7 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <section v-if="showHitl" class="hitl-panel" :class="{ folded: hitlCollapsed }" aria-label="待确认">
+    <section v-if="showHitl" class="hitl-panel" :class="{ folded: hitlCollapsed, full: hitlFull }" aria-label="待确认">
       <template v-if="hitlCollapsed">
         <p class="hitl-kicker">待确认</p>
         <p class="hitl-bar">manager 停在这里，需要你的决定。</p>
@@ -1207,19 +1533,34 @@ onUnmounted(() => {
             <p class="hitl-kicker">待确认</p>
             <h3>交给你确认</h3>
           </div>
-          <button type="button" class="hitl-toggle" @click="hitlCollapsed = true">收起</button>
+          <div class="hitl-tools">
+            <button type="button" class="hitl-toggle" :aria-pressed="hitlFull" @click="hitlFull = !hitlFull">
+              {{ hitlFull ? '退出全屏' : '全屏' }}
+            </button>
+            <button type="button" class="hitl-toggle" @click="foldHitl">收起</button>
+          </div>
         </div>
         <p class="hitl-lead">写下你的决定；确认并继续会摘掉 ai/hitl，交回 manager。</p>
-        <p v-if="hitlReason" class="hitl-reason">{{ hitlReason }}</p>
-        <p v-else-if="latestNote" class="hitl-reason">{{ latestNote.body }}</p>
+        <div v-if="hitlSource" class="hitl-reason issue-body" v-md="hitlSource" />
         <p v-else class="hitl-empty">这张 issue 上还没有评论。决定写在下面。</p>
-        <label class="hitl-field">
+        <label class="hitl-field" @dragover.prevent @drop.prevent="onHitlDrop">
           <span>你的决定</span>
-          <textarea v-model="hitlDraft" rows="2" placeholder="按提案继续" />
+          <ul v-if="hitlFiles.length" class="pending">
+            <li v-for="file in hitlFiles" :key="file.url">
+              <img v-if="picture(file.name)" :src="file.url" :alt="file.name" />
+              <span>{{ file.name }}</span>
+              <button type="button" @click="removeHitlFile(file.url)">移除</button>
+            </li>
+          </ul>
+          <textarea v-model="hitlDraft" rows="2" placeholder="按提案继续，图片和文件可以直接粘贴" @paste="onHitlPaste" />
         </label>
         <p v-if="hitlError" class="goal-error">{{ hitlError }}</p>
         <div class="hitl-actions">
-          <button type="button" class="hitl-go" :disabled="hitlBusy" @click="submitHitl">确认并继续</button>
+          <label class="attach">
+            {{ hitlUploading ? '正在上传' : '附件' }}
+            <input type="file" multiple :disabled="hitlBusy || hitlUploading" @change="pickFiles($event, 'hitl')" />
+          </label>
+          <button type="button" class="hitl-go" :disabled="hitlBusy || hitlUploading" @click="submitHitl">确认并继续</button>
           <button type="button" class="hitl-stop" :disabled="hitlBusy" @click="dismissHitl">结束确认</button>
         </div>
       </template>
@@ -1227,7 +1568,9 @@ onUnmounted(() => {
 
     <div v-if="pane === 'issue'" ref="bodyEl" class="detail-body">
       <div class="issue-actions">
+        <p v-if="codeNotice" class="code-note">{{ codeNotice }}</p>
         <RouterLink class="spec-entry" :to="{ name: 'task-spec', params: { code: task.code } }">规格</RouterLink>
+        <a class="code-entry" :href="`/api/tasks/${task.code}/code`" target="_blank" rel="noopener noreferrer">看代码</a>
         <a
           v-if="!showingContract"
           class="gitlab"
@@ -1300,6 +1643,16 @@ onUnmounted(() => {
       </section>
 
       <section class="links">
+        <h3>调试环境</h3>
+        <p v-if="!debugEnvUrl" class="empty">还没有调试环境。</p>
+        <ul v-else class="env-list">
+          <li>
+            <a :href="debugEnvUrl" target="_blank" rel="noreferrer">{{ debugEnvUrl }}</a>
+          </li>
+        </ul>
+      </section>
+
+      <section class="links">
         <h3>测试环境</h3>
         <p v-if="environments.length === 0" class="empty">还没有测试环境。</p>
         <ul v-else class="env-list">
@@ -1326,7 +1679,7 @@ onUnmounted(() => {
         <p v-else-if="issueBodyState === 'login'" class="empty">登录后才能读取 GitLab 上的正文。</p>
         <p v-else-if="issueBodyState === 'error'" class="empty">GitLab 上的正文没有读到。</p>
         <p v-else-if="issueBodyState === 'empty'" class="empty">这张 issue 在 GitLab 上没有正文。</p>
-        <div v-else class="issue-body" v-html="issueBodyHtml" />
+        <div v-else class="issue-body" v-md="issueBody" />
       </section>
 
       <section class="comments">
@@ -1342,7 +1695,7 @@ onUnmounted(() => {
               <strong>{{ note.author }}</strong>
               <time :datetime="note.createdAt">{{ note.time }}</time>
             </div>
-            <div class="issue-body" v-html="note.html" />
+            <div class="issue-body" v-md="note.body" />
           </li>
           <li v-if="hiddenNotes.length > 0" class="fold-row">
             <button type="button" class="fold" @click="notesExpanded = !notesExpanded">
@@ -1356,7 +1709,7 @@ onUnmounted(() => {
                 <strong>{{ note.author }}</strong>
                 <time :datetime="note.createdAt">{{ note.time }}</time>
               </div>
-              <div class="issue-body" v-html="note.html" />
+              <div class="issue-body" v-md="note.body" />
             </li>
           </template>
           <li v-for="note in trailingNotes" :key="note.id" class="comment">
@@ -1365,7 +1718,7 @@ onUnmounted(() => {
               <strong>{{ note.author }}</strong>
               <time :datetime="note.createdAt">{{ note.time }}</time>
             </div>
-            <div class="issue-body" v-html="note.html" />
+            <div class="issue-body" v-md="note.body" />
           </li>
         </ol>
       </section>
@@ -1436,14 +1789,38 @@ onUnmounted(() => {
           <p class="hint">请联系管理员处理。</p>
         </div>
       </div>
-      <div v-else class="session-live">
+      <div v-else class="session-live" :class="{ split: focusAgent !== 'group' }">
+        <aside v-if="focusAgent !== 'group'" class="session-list" aria-label="会话">
+          <div class="session-list-head">
+          <p class="session-list-k">会话</p>
+          <button v-if="canOpenWork" type="button" class="session-new" :disabled="openingSession" @click="startWorkSession">
+            {{ openingSession ? '正在新开' : '新会话' }}
+          </button>
+        </div>
+          <p v-if="workSessions.length === 0" class="empty">还没有会话。</p>
+          <button
+            v-for="session in workSessions"
+            :key="session.id"
+            type="button"
+            :class="{ on: session.id === selectedSessionId }"
+            @click="selectedSessionId = session.id"
+          >
+            <span class="session-title">{{ session.title }}</span>
+            <span class="session-meta">
+              <em :class="session.state">{{ sessionStateLabel(session.state) }}</em>
+              <time :datetime="messageStamp(session.openedAt)">{{ messageClock(session.openedAt) }}</time>
+            </span>
+          </button>
+          <p v-if="canOpenWork" class="session-policy">发送仍写进当前这条。上一轮没做完就继续。点「新会话」才另开一条空线程。</p>
+        </aside>
+        <div class="session-main">
         <p v-if="threadState === 'loading'" class="empty">正在读取对话。</p>
         <p v-else-if="threadState === 'error'" class="empty">对话没有读到。</p>
         <VirtualThread
           v-else
           ref="threadEl"
           class="thread"
-          :items="messages"
+          :items="visibleMessages"
           :item-key="messageKey"
           :pinned="stickToBottom"
           @scroll="onThreadScroll"
@@ -1456,18 +1833,22 @@ onUnmounted(() => {
           </li>
           </template>
           <template #default="{ item: message, index }">
+          <li v-if="sessionShift(index)" class="session-break">
+            <span>{{ message.agentName }} 换到 {{ sessionTitle(message) }}</span>
+          </li>
           <li v-if="showTimeNode(index)" class="time-node">
             <time :datetime="messageStamp(message.createdAt)">{{ messageClock(message.createdAt) }}</time>
           </li>
           <li :class="place(message)">
             <div class="bubble">
-              <div class="speaker" :class="{ bare: !showIdentity(message) }">
+              <div class="speaker" :class="{ bare: !showIdentity(message) && !showSessionTag(message) }">
                 <template v-if="showIdentity(message)">
                   <span class="avatar">{{ identity(message).mark }}</span>
                   <strong>{{ identity(message).name }}</strong>
                   <em v-if="identity(message).tag">{{ identity(message).tag }}</em>
                   <span v-if="identity(message).toward" class="toward">发给 {{ identity(message).toward }}</span>
                 </template>
+                <span v-if="showSessionTag(message)" class="session-tag">{{ sessionTitle(message) }}</span>
                 <time class="when" :datetime="messageStamp(message.createdAt)">{{ messageClock(message.createdAt) }}</time>
               </div>
               <template v-for="(part, partIndex) in message.parts" :key="`${message.agentId}-${message.seq}-${partIndex}`">
@@ -1483,10 +1864,20 @@ onUnmounted(() => {
                   <pre v-if="partOpen(message, partIndex) && part.arguments">{{ part.arguments }}</pre>
                   <pre v-if="partOpen(message, partIndex) && part.observation">{{ part.observation }}</pre>
                 </details>
+                <a
+                  v-else-if="part.kind === 'file' && remotePath(part.path)"
+                  class="file-shot"
+                  :href="part.path"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <img v-if="picture(part.name || part.path || '')" :src="part.path" :alt="part.name || '图片'" />
+                  <span>{{ part.name || '附件' }}</span>
+                </a>
                 <button v-else-if="part.kind === 'file'" type="button" class="file-ref" @click="openAttachment(part.path, message.agentId)">
                   {{ part.name || part.path }}
                 </button>
-                <div v-else-if="part.text" class="issue-body" v-html="renderMarkdown(part.text)" />
+                <div v-else-if="part.text" class="issue-body" v-md="part.text" />
               </template>
               <p v-if="message.role === 'assistant' && message.status === 'running'" class="hint">正在回复</p>
               <p v-else-if="message.status === 'failed'" class="create-error">这轮没有完成。</p>
@@ -1494,26 +1885,44 @@ onUnmounted(() => {
           </li>
           </template>
           <template #after>
-          <li v-if="messages.length === 0" class="thread-empty">
+          <li v-if="visibleMessages.length === 0" class="thread-empty">
             <p class="empty">还没有消息。</p>
           </li>
           </template>
         </VirtualThread>
-        <p v-if="focusAgent === 'group'" class="group-note">选择一个 Agent 再发送。群聊按时间把各自的会话铺在一起。</p>
-        <form v-else class="reply" @submit.prevent="send">
+        <p v-if="focusAgent === 'group'" class="group-note">群聊按时间铺开。一个 Agent 有多条会话时，消息上会标出会话，换会话处单独隔开。发送要先选中 Agent，写进它当前这条。</p>
+        <p v-else-if="readingHistory" class="history-note">
+          这是较早的会话，只供回看。
+          <button type="button" @click="openCurrentSession">回到当前会话</button>
+        </p>
+        <form v-else class="reply" @submit.prevent="send" @dragover.prevent @drop.prevent="onReplyDrop">
+          <ul v-if="replyFiles.length" class="pending">
+            <li v-for="file in replyFiles" :key="file.url">
+              <img v-if="picture(file.name)" :src="file.url" :alt="file.name" />
+              <span>{{ file.name }}</span>
+              <button type="button" @click="removeReplyFile(file.url)">移除</button>
+            </li>
+          </ul>
           <textarea
             v-model="draft"
             rows="3"
-            placeholder="发给这个 Agent"
+            placeholder="发给这个 Agent，图片和文件可以直接粘贴"
             :disabled="sending || replying"
             @compositionstart="onDraftCompositionStart"
             @compositionend="onDraftCompositionEnd"
             @keydown="onDraftKeydown"
+            @paste="onReplyPaste"
           />
           <p v-if="sendError" class="create-error">{{ sendError }}</p>
-          <button type="submit" :disabled="sending || replying || !draft.trim()">
-            {{ sending ? '正在发送' : '发送' }}
-          </button>
+          <div class="reply-actions">
+            <label class="attach">
+              {{ replyUploading ? '正在上传' : '附件' }}
+              <input type="file" multiple :disabled="sending || replying || replyUploading" @change="pickFiles($event, 'reply')" />
+            </label>
+            <button type="submit" class="send" :disabled="sending || replying || replyUploading || (!draft.trim() && !replyFiles.length)">
+              {{ sending ? '正在发送' : '发送' }}
+            </button>
+          </div>
         </form>
         <section v-if="fileView" class="file-view" role="dialog" aria-label="附件">
           <header>
@@ -1524,6 +1933,7 @@ onUnmounted(() => {
           <p v-else-if="fileView.binary" class="empty">这个附件不能按文本打开。</p>
           <pre v-else>{{ fileView.text }}</pre>
         </section>
+        </div>
       </div>
       </template>
     </div>
@@ -2327,7 +2737,158 @@ h3 {
   overflow: hidden;
 }
 
-.session-live > .thread {
+.session-live.split {
+  flex-direction: row;
+  gap: 14px;
+}
+
+.session-list {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  width: 188px;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 12px;
+}
+
+.session-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-list-k {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.session-new {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.session-new:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.session-list > button {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-list > button.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.session-title {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.session-meta em {
+  font-style: normal;
+  font-weight: 650;
+}
+
+.session-meta em.running {
+  color: var(--accent);
+}
+
+.session-meta em.interrupted {
+  color: var(--danger, #9a3412);
+}
+
+.session-meta time {
+  font-variant-numeric: tabular-nums;
+}
+
+.session-policy,
+.history-note {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.history-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.history-note button {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.session-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.session-break {
+  display: flex;
+  justify-content: center;
+}
+
+.session-break span {
+  border-radius: 999px;
+  padding: 2px 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.speaker .session-tag {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.session-main > .thread {
   display: block;
   flex: 1;
   min-height: 0;
@@ -2432,6 +2993,25 @@ h3 {
   cursor: pointer;
 }
 
+.file-shot {
+  display: grid;
+  gap: 6px;
+  width: fit-content;
+  max-width: 240px;
+  margin-top: 8px;
+  color: var(--accent);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.file-shot img {
+  width: 160px;
+  max-height: 160px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
 .file-view {
   position: absolute;
   inset: 0;
@@ -2533,15 +3113,20 @@ textarea {
   color: var(--ink);
 }
 
-.reply button {
-  justify-self: end;
+.reply-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.reply button.send {
   border-radius: 999px;
   padding: 8px 14px;
   background: var(--accent);
   color: white;
 }
 
-.reply button:disabled {
+.reply button.send:disabled {
   opacity: 0.45;
   cursor: default;
 }
@@ -2590,6 +3175,12 @@ textarea {
   margin: 0;
 }
 
+.hitl-tools {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
 .hitl-toggle {
   flex-shrink: 0;
   border: 1px solid var(--line);
@@ -2628,9 +3219,42 @@ textarea {
   padding: 8px 10px;
   border-radius: 10px;
   background: var(--surface);
-  white-space: pre-wrap;
-  font-size: 12.5px;
-  line-height: 1.45;
+  font-size: 13px;
+}
+
+.hitl-panel.full {
+  position: fixed;
+  inset: 12px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: none;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 18px 50px rgba(40, 32, 20, 0.18);
+}
+
+.hitl-panel.full::before {
+  content: '';
+  position: fixed;
+  inset: -12px;
+  z-index: -1;
+  background: rgba(28, 25, 20, 0.32);
+}
+
+.hitl-panel.full .hitl-head,
+.hitl-panel.full .hitl-lead,
+.hitl-panel.full .hitl-field,
+.hitl-panel.full .hitl-actions,
+.hitl-panel.full .hitl-empty {
+  flex-shrink: 0;
+}
+
+.hitl-panel.full .hitl-reason {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
 }
 
 .hitl-field {
@@ -2659,6 +3283,56 @@ textarea {
 .hitl-actions {
   display: flex;
   gap: 8px;
+}
+
+.pending {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pending li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.pending img {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 8px;
+}
+
+.pending button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.attach {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 8px 14px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.attach input {
+  display: none;
 }
 
 .hitl-go,
@@ -2833,7 +3507,18 @@ textarea {
   margin-bottom: 16px;
 }
 
+.code-note {
+  margin: 0;
+  padding: 6px 14px;
+  border: 1px solid #f3c2ba;
+  border-radius: 999px;
+  background: #fdece9;
+  color: #8d3a32;
+  font-size: 13px;
+}
+
 .spec-entry,
+.code-entry,
 .gitlab,
 .local-agent {
   display: inline-flex;
@@ -2848,6 +3533,11 @@ textarea {
 .spec-entry {
   background: var(--accent);
   color: #fff;
+}
+
+.code-entry {
+  border: 1px solid var(--line);
+  color: var(--accent);
 }
 
 .gitlab,
@@ -2878,6 +3568,37 @@ textarea {
   cursor: default;
 }
 
+.ship-task,
+.delete-task {
+  border: 1px solid var(--danger-soft);
+  color: var(--danger);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  background: var(--danger-soft);
+  cursor: pointer;
+  padding: 6px 14px;
+  border-radius: 999px;
+}
+
+.ship-task {
+  border-color: #b7e4c7;
+  background: #e7f6ee;
+  color: #0b7a45;
+}
+
+.ship-task:disabled,
+.delete-task:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.delete-note {
+  margin: 8px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+}
+
 .next-panel {
   margin-bottom: 20px;
 }
@@ -2886,6 +3607,20 @@ textarea {
   margin-left: 8px;
   color: var(--muted);
   font-size: 13px;
+}
+
+.debug-env {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+
+.debug-env a {
+  color: var(--accent);
+  overflow-wrap: anywhere;
 }
 
 .release-edit {

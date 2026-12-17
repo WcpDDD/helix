@@ -107,7 +107,7 @@ class GoalServiceTest {
 		ScheduleLog journal = new ScheduleLog(Path.of("target", "goal-" + System.nanoTime()), ScheduleLog.MAX_BYTES);
 		ManagerAnalysis analysis = new ManagerAnalysis(mock(AgentRepository.class), mock(AgentSessionService.class),
 				new MockRuntime(), presence, journal);
-		GoalService goals = new GoalService(gitlab, analysis, new MockRuntime(), presence);
+		GoalService goals = new GoalService(gitlab, analysis, new MockRuntime(), presence, null);
 
 		GoalService.GoalView view = goals.status("tok", project(), 235);
 
@@ -119,7 +119,7 @@ class GoalServiceTest {
 		ScheduleLog journal = new ScheduleLog(Path.of("target", "goal-" + System.nanoTime()), ScheduleLog.MAX_BYTES);
 		AgentPresence presence = new AgentPresence(Duration.ofSeconds(15));
 		ManagerAnalysis analysis = new ManagerAnalysis(repository, sessions, new MockRuntime(), presence, journal);
-		return new GoalService(gitlab, analysis, new MockRuntime(), presence);
+		return new GoalService(gitlab, analysis, new MockRuntime(), presence, null);
 	}
 
 	private static ProjectEntity project() {

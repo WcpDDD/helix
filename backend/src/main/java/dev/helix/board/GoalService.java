@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
+import dev.helix.agentkit.HomeObjectStore;
 import dev.helix.gitlab.GitlabIssueClient;
 import dev.helix.worker.AgentPresence;
 import dev.helix.gitlab.GitlabIssueClient.OpenedIssue;
@@ -24,11 +25,15 @@ public class GoalService {
 
 	private final AgentPresence presence;
 
-	public GoalService(GitlabIssueClient gitlab, ManagerAnalysis managers, MockRuntime runtime, AgentPresence presence) {
+	private final HomeObjectStore objects;
+
+	public GoalService(GitlabIssueClient gitlab, ManagerAnalysis managers, MockRuntime runtime, AgentPresence presence,
+			HomeObjectStore objects) {
 		this.gitlab = gitlab;
 		this.managers = managers;
 		this.runtime = runtime;
 		this.presence = presence;
+		this.objects = objects;
 	}
 
 	public GoalView start(String token, ProjectEntity project, int iid, String goal) {
@@ -57,7 +62,12 @@ public class GoalService {
 	}
 
 	public GoalView confirm(String token, ProjectEntity project, int iid, String decision) {
+		return confirm(token, project, iid, decision, List.of());
+	}
+
+	public GoalView confirm(String token, ProjectEntity project, int iid, String decision, List<AttachedFile> files) {
 		String text = decision == null || decision.isBlank() ? "人已确认，继续。" : decision.strip();
+		List<AttachedFile> attached = accept(files);
 		try {
 			gitlab.removeLabel(token, project.getGitHost(), project.getGitOwner(), project.getGitRepo(), iid, ProposalDraft.HITL);
 			gitlab.addLabel(token, project.getGitHost(), project.getGitOwner(), project.getGitRepo(), iid, ProposalDraft.AI);
@@ -70,8 +80,24 @@ public class GoalService {
 		if (!labels.contains(ProposalDraft.AI)) {
 			labels.add(ProposalDraft.AI);
 		}
-		managers.analyze(token, project, iid, labels, "人已确认：" + text);
+		managers.analyze(token, project, iid, labels, "人已确认：" + text, attached);
 		return view(token, project, iid);
+	}
+
+	private List<AttachedFile> accept(List<AttachedFile> files) {
+		if (files == null || files.isEmpty()) {
+			return List.of();
+		}
+		List<AttachedFile> accepted = new ArrayList<>();
+		for (AttachedFile file : files) {
+			if (file == null || file.path() == null || file.path().isBlank()) {
+				continue;
+			}
+			String path = objects == null ? file.path().strip() : objects.requireOwned(file.path());
+			String name = file.name() == null || file.name().isBlank() ? "附件" : file.name().strip();
+			accepted.add(new AttachedFile(path, name));
+		}
+		return List.copyOf(accepted);
 	}
 
 	public GoalView release(String token, ProjectEntity project, int iid) {
@@ -132,15 +158,18 @@ public class GoalService {
 	private static ResponseStatusException failed(GitlabIssueException exception) {
 		int status = exception.status();
 		if (status == 401 || status == 403) {
-			return new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+			return new ResponseStatusException(HttpStatus.UNAUTHORIZED, "GitLab 身份无效。");
 		}
 		if (status == 404) {
-			return new ResponseStatusException(HttpStatus.NOT_FOUND);
+			return new ResponseStatusException(HttpStatus.NOT_FOUND, "没有这个 issue。");
 		}
-		return new ResponseStatusException(HttpStatus.BAD_GATEWAY);
+		return new ResponseStatusException(HttpStatus.BAD_GATEWAY, "GitLab 没有接受这次调度。");
 	}
 
 	public record GoalView(String phase, String note) {
+	}
+
+	public record AttachedFile(String path, String name) {
 	}
 
 }

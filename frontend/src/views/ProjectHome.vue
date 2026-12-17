@@ -11,7 +11,7 @@ import {
   type HomeAgentMessage,
   type HomeAgentTool,
 } from '@/api/client'
-import { renderMarkdown } from '@/markdown'
+import { clipboardFiles, namedPaste, picture } from '@/pasteFiles'
 import { useProjectStore } from '@/stores/projects'
 
 const projects = useProjectStore()
@@ -292,11 +292,27 @@ async function pick(event: Event) {
   const input = event.target as HTMLInputElement
   const chosen = Array.from(input.files ?? [])
   input.value = ''
-  if (!chosen.length || locked.value) return
+  await uploadChosen(chosen)
+}
+
+function onPaste(event: ClipboardEvent) {
+  const chosen = clipboardFiles(event.clipboardData)
+  if (!chosen.length) return
+  event.preventDefault()
+  void uploadChosen(chosen)
+}
+
+function onDrop(event: DragEvent) {
+  void uploadChosen(Array.from(event.dataTransfer?.files ?? []))
+}
+
+async function uploadChosen(chosen: File[]) {
+  const batch = chosen.filter((file) => file.size > 0).map(namedPaste)
+  if (!batch.length || locked.value) return
   uploading.value = true
   error.value = ''
   try {
-    for (const file of chosen) {
+    for (const file of batch) {
       files.value = [...files.value, await uploadHomeFile(file)]
     }
   } catch (caught) {
@@ -338,13 +354,6 @@ function clock(value: string) {
   return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
-function picture(name: string) {
-  return /\.(png|jpe?g|gif|webp)$/i.test(name)
-}
-
-function html(text: string) {
-  return renderMarkdown(text)
-}
 </script>
 
 <template>
@@ -410,15 +419,16 @@ function html(text: string) {
             <pre v-if="tool.observation">{{ tool.observation }}</pre>
           </details>
           <p v-if="item.role === 'assistant' && item.status === 'running'" class="wait">正在执行{{ subject(item) ? ` ${subject(item)}` : '' }} <span class="elapsed">{{ elapsed(item) }}</span></p>
-          <div v-if="item.role === 'assistant' && item.text" class="md" v-html="html(item.text)" />
+          <div v-if="item.role === 'assistant' && item.text" class="md" v-md="item.text" />
           <p v-else-if="item.status === 'failed' && !item.text" class="wait">这轮没有完成。</p>
         </div>
       </article>
       </template>
     </VirtualThread>
-    <form class="composer" @submit.prevent="submit">
+    <form class="composer" @submit.prevent="submit" @dragover.prevent @drop.prevent="onDrop">
       <ul v-if="files.length" class="pending">
         <li v-for="file in files" :key="file.url">
+          <img v-if="picture(file.name)" :src="file.url" :alt="file.name" />
           <span>{{ file.name }}</span>
           <button type="button" @click="removeFile(file.url)">移除</button>
         </li>
@@ -428,11 +438,12 @@ function html(text: string) {
         <textarea
           v-model="draft"
           rows="2"
-          placeholder="写下要处理的问题"
+          placeholder="写下要处理的问题，图片和文件可以直接粘贴"
           :disabled="locked"
           @compositionstart="onCompositionStart"
           @compositionend="onCompositionEnd"
           @keydown="onKeydown"
+          @paste="onPaste"
         />
       </label>
       <div class="bar">
@@ -762,6 +773,19 @@ textarea:disabled {
 .quiet:disabled,
 .composer button:disabled {
   color: var(--muted);
+}
+
+.pending li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pending img {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 8px;
 }
 
 .pending button {

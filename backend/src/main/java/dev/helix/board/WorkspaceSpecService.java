@@ -36,9 +36,13 @@ public class WorkspaceSpecService {
 	}
 
 	public SpecCheckout checkout(long projectId, int number) {
+		List<AgentSessionEntity> bound = sessions.findByProjectIdAndIssueNumberOrderByAgentIdAsc(projectId, number);
+		if (bound.isEmpty()) {
+			return new SpecCheckout("", "", List.of());
+		}
 		Set<String> seen = new LinkedHashSet<>();
 		CallableWorker worker = null;
-		for (AgentSessionEntity session : sessions.findByProjectIdAndIssueNumberOrderByAgentIdAsc(projectId, number)) {
+		for (AgentSessionEntity session : bound) {
 			if (!seen.add(session.getWorkerId())) {
 				continue;
 			}

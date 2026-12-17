@@ -13,7 +13,7 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 public final class BoardFile {
 
-	private static final BoardFile EMPTY = new BoardFile(Map.of(), Set.of(), Map.of(), Map.of(), Map.of());
+	private static final BoardFile EMPTY = new BoardFile(Map.of(), Set.of(), Map.of(), Map.of(), Map.of(), Map.of());
 
 	private final Map<Integer, List<Integer>> childrenByMain;
 
@@ -25,13 +25,17 @@ public final class BoardFile {
 
 	private final Map<Integer, List<String>> owners;
 
+	private final Map<Integer, String> debugEnvs;
+
 	private BoardFile(Map<Integer, List<Integer>> childrenByMain, Set<Integer> children,
-			Map<Integer, List<Edge>> edgesByMain, Map<Integer, String> authors, Map<Integer, List<String>> owners) {
+			Map<Integer, List<Edge>> edgesByMain, Map<Integer, String> authors, Map<Integer, List<String>> owners,
+			Map<Integer, String> debugEnvs) {
 		this.childrenByMain = childrenByMain;
 		this.children = children;
 		this.edgesByMain = edgesByMain;
 		this.authors = authors;
 		this.owners = owners;
+		this.debugEnvs = debugEnvs;
 	}
 
 	public static BoardFile empty() {
@@ -62,6 +66,22 @@ public final class BoardFile {
 		return owners.getOrDefault(main, List.of());
 	}
 
+	public int taskOf(int number) {
+		if (childrenByMain.containsKey(number)) {
+			return number;
+		}
+		for (Map.Entry<Integer, List<Integer>> entry : childrenByMain.entrySet()) {
+			if (entry.getValue().contains(number)) {
+				return entry.getKey();
+			}
+		}
+		return number;
+	}
+
+	public String debugEnvOf(int number) {
+		return debugEnvs.getOrDefault(taskOf(number), "");
+	}
+
 	public static BoardFile parse(String yaml) {
 		if (yaml == null || yaml.isBlank()) {
 			return EMPTY;
@@ -88,6 +108,7 @@ public final class BoardFile {
 		Map<Integer, List<Edge>> edgesByMain = new LinkedHashMap<>();
 		Map<Integer, String> authors = new LinkedHashMap<>();
 		Map<Integer, List<String>> owners = new LinkedHashMap<>();
+		Map<Integer, String> debugEnvs = new LinkedHashMap<>();
 		for (Object item : taskList) {
 			Map<String, Object> task = mapping(item, "board.yaml 的每一条任务要是一组字段");
 			int main = number(task.get("main"), "main");
@@ -110,9 +131,41 @@ public final class BoardFile {
 			if (!ownerNames.isEmpty()) {
 				owners.put(main, ownerNames);
 			}
+			String debugEnv = debugEnvText(task.get("debug_env"), main);
+			if (debugEnv != null) {
+				debugEnvs.put(main, debugEnv);
+			}
 		}
 		return new BoardFile(Map.copyOf(childrenByMain), Set.copyOf(childNumbers), Map.copyOf(edgesByMain),
-				Map.copyOf(authors), Map.copyOf(owners));
+				Map.copyOf(authors), Map.copyOf(owners), Map.copyOf(debugEnvs));
+	}
+
+	public static String without(String yaml, int main) {
+		if (main <= 0) {
+			throw new IllegalArgumentException("issue 编号不对");
+		}
+		String text = yaml == null ? "" : yaml;
+		if (text.isBlank()) {
+			return text;
+		}
+		String normalized = text.replace("\r\n", "\n").replace('\r', '\n');
+		boolean trailing = normalized.endsWith("\n");
+		List<String> lines = new ArrayList<>(List.of(normalized.split("\n", -1)));
+		if (trailing && !lines.isEmpty() && lines.get(lines.size() - 1).isEmpty()) {
+			lines.remove(lines.size() - 1);
+		}
+		int start = mainLine(lines, main);
+		if (start < 0) {
+			return text;
+		}
+		int end = blockEnd(lines, start);
+		lines.subList(start, end).clear();
+		String next = String.join("\n", lines);
+		if (!next.endsWith("\n")) {
+			next = next + "\n";
+		}
+		parse(next.isBlank() ? "version: 1\ntasks:\n" : next);
+		return next;
 	}
 
 	public static String withPeople(String yaml, int main, String author, List<String> owners) {
@@ -201,6 +254,88 @@ public final class BoardFile {
 		String next = String.join("\n", lines) + "\n";
 		parse(next);
 		return next;
+	}
+
+	public static String withDebugEnv(String yaml, int main, String url) {
+		if (main <= 0) {
+			throw new IllegalArgumentException("issue 编号不对");
+		}
+		String cleaned = url == null ? "" : url.strip();
+		if (!cleaned.isEmpty()) {
+			checkDebugEnv(cleaned);
+		}
+		String text = yaml == null ? "" : yaml.replace("\r\n", "\n").replace('\r', '\n');
+		if (text.isBlank()) {
+			if (cleaned.isEmpty()) {
+				return "";
+			}
+			text = "version: 1\ntasks:\n";
+		}
+		boolean trailing = text.endsWith("\n");
+		List<String> lines = new ArrayList<>(List.of(text.split("\n", -1)));
+		if (trailing && !lines.isEmpty() && lines.get(lines.size() - 1).isEmpty()) {
+			lines.remove(lines.size() - 1);
+		}
+		if (!hasTasks(lines)) {
+			throw new IllegalArgumentException("board.yaml 没有 tasks");
+		}
+		int start = mainLine(lines, main);
+		if (start < 0 && cleaned.isEmpty()) {
+			String next = text.endsWith("\n") ? text : text + "\n";
+			parse(next);
+			return next;
+		}
+		if (start < 0) {
+			lines.add("  - main: " + main);
+			lines.add("    debug_env: " + quote(cleaned));
+		}
+		else {
+			int end = blockEnd(lines, start);
+			int at = keyLine(lines, start, end, "debug_env");
+			if (at >= 0) {
+				int removeUntil = at + 1;
+				while (removeUntil < end) {
+					String line = lines.get(removeUntil);
+					if (line.isBlank() || indentOf(line) > 4) {
+						removeUntil++;
+						continue;
+					}
+					break;
+				}
+				lines.subList(at, removeUntil).clear();
+			}
+			if (!cleaned.isEmpty()) {
+				lines.add(start + 1, "    debug_env: " + quote(cleaned));
+			}
+		}
+		String next = String.join("\n", lines) + "\n";
+		parse(next);
+		return next;
+	}
+
+	private static String debugEnvText(Object value, int main) {
+		if (value == null) {
+			return null;
+		}
+		if (!(value instanceof String text)) {
+			throw new IllegalArgumentException("任务 #" + main + " 的 debug_env 要是地址");
+		}
+		String url = text.strip();
+		if (url.isEmpty()) {
+			return null;
+		}
+		checkDebugEnv(url);
+		return url;
+	}
+
+	private static void checkDebugEnv(String url) {
+		if (url.length() > 2000 || url.indexOf('\n') >= 0 || url.indexOf('\r') >= 0 || url.indexOf(' ') >= 0
+				|| url.indexOf('\t') >= 0) {
+			throw new IllegalArgumentException("调试环境地址不对");
+		}
+		if (!url.startsWith("http://") && !url.startsWith("https://")) {
+			throw new IllegalArgumentException("调试环境地址要是 http 或 https");
+		}
 	}
 
 	private static boolean hasTasks(List<String> lines) {

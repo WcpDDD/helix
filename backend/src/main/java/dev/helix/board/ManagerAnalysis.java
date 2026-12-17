@@ -46,6 +46,11 @@ public class ManagerAnalysis {
 	}
 
 	public void analyze(String accessToken, ProjectEntity project, int iid, List<String> labels, String goal) {
+		analyze(accessToken, project, iid, labels, goal, List.of());
+	}
+
+	public void analyze(String accessToken, ProjectEntity project, int iid, List<String> labels, String goal,
+			List<GoalService.AttachedFile> files) {
 		if (project.getId() == null) {
 			return;
 		}
@@ -79,6 +84,17 @@ public class ManagerAnalysis {
 			ObjectNode body = json.createObjectNode();
 			String text = delegated ? "目标：" + goal.strip() + "。做这一轮。" : "做这一轮。";
 			body.put("text", text);
+			if (files != null && !files.isEmpty()) {
+				var listed = body.putArray("files");
+				for (GoalService.AttachedFile file : files) {
+					if (file == null || file.path() == null || file.path().isBlank()) {
+						continue;
+					}
+					ObjectNode attached = listed.addObject();
+					attached.put("path", file.path().strip());
+					attached.put("name", file.name() == null || file.name().isBlank() ? "附件" : file.name().strip());
+				}
+			}
 			sessions.say(project.getId(), iid, manager.getName(), json.writeValueAsString(body));
 		}
 		catch (ResponseStatusException exception) {

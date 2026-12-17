@@ -20,6 +20,8 @@ final class WecomLink {
 
 	private final WecomRouter router;
 
+	private final java.util.function.Consumer<String> spoken;
+
 	private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
 
 	private final ScheduledExecutorService clock = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -50,10 +52,12 @@ final class WecomLink {
 
 	private int attempt;
 
-	WecomLink(String botId, String secret, WecomRouter router) {
+	WecomLink(String botId, String secret, WecomRouter router, java.util.function.Consumer<String> spoken) {
 		this.botId = botId;
 		this.secret = secret;
 		this.router = router;
+		this.spoken = spoken == null ? text -> {
+		} : spoken;
 	}
 
 	void start() {
@@ -73,6 +77,10 @@ final class WecomLink {
 		clock.shutdownNow();
 	}
 
+	boolean ready() {
+		return authenticated && socket != null && !stopping;
+	}
+
 	void send(String text) {
 		WebSocket current = socket;
 		if (current == null || stopping) {
@@ -80,6 +88,12 @@ final class WecomLink {
 		}
 		synchronized (this) {
 			tail = tail.handle((ok, error) -> null).thenCompose(ignored -> current.sendText(text, true));
+		}
+		try {
+			spoken.accept(text);
+		}
+		catch (RuntimeException exception) {
+			System.out.println("机器人消息没有记入时序");
 		}
 	}
 

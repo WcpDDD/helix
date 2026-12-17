@@ -53,4 +53,28 @@ public class ProjectAccess {
 		}
 	}
 
+	/**
+	 * 只认 GitLab 上这个 workspace 项目的成员级别，不看 Helix 里存下来的角色。
+	 * 维护者是 40，所有者是 50。
+	 */
+	public void requireWorkspaceMaintainer(String accessToken, ProjectEntity project, GitlabUser user, String denied) {
+		if (user == null || user.id() <= 0 || accessToken == null || accessToken.isBlank()) {
+			throw new ResponseStatusException(HttpStatus.FORBIDDEN, denied);
+		}
+		int level;
+		try {
+			level = gitlab.accessLevel(accessToken, project.getGitHost(), project.getGitOwner(), project.getGitRepo(),
+					user.id());
+		}
+		catch (GitlabIssueException exception) {
+			if (exception.status() == 401) {
+				throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+			}
+			throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "没有读到这个项目上的角色。");
+		}
+		if (level < 40) {
+			throw new ResponseStatusException(HttpStatus.FORBIDDEN, denied);
+		}
+	}
+
 }

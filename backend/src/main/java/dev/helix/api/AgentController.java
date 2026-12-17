@@ -47,19 +47,19 @@ public class AgentController {
 	@PostMapping
 	public AgentView create(@RequestBody AgentDraft draft, HttpSession session) {
 		requireUser(session);
-		return agents.create(currentProject.resolve(session), draft);
+		return agents.create(currentProject.resolve(session), draft, requireUser(session).username());
 	}
 
 	@PutMapping("/{name}")
 	public AgentView update(@PathVariable String name, @RequestBody AgentDraft draft, HttpSession session) {
 		requireUser(session);
-		return agents.update(currentProject.resolve(session), name, draft);
+		return agents.update(currentProject.resolve(session), name, draft, requireUser(session).username());
 	}
 
 	@DeleteMapping("/{name}")
 	public void delete(@PathVariable String name, HttpSession session) {
 		requireUser(session);
-		agents.delete(currentProject.resolve(session), name);
+		agents.delete(currentProject.resolve(session), name, requireUser(session).username());
 	}
 
 	@ExceptionHandler(ResponseStatusException.class)

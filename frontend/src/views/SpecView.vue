@@ -64,6 +64,7 @@ function back() {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 
 .bar {
@@ -102,8 +103,11 @@ h1 {
 }
 
 .reader {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 
 @media (max-width: 800px) {

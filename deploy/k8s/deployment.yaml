@@ -19,7 +19,7 @@ spec:
         - name: harbor-secret
       initContainers:
         - name: prepare
-          image: harbor.oalite.com/devops/helix:20261109-1
+          image: harbor.oalite.com/devops/helix:20261215-3
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "mkdir -p /var/helix/work /var/helix/agents /var/helix/workers /var/helix/agentkit/backend /var/helix/agentkit/worker"]
           volumeMounts:
@@ -27,7 +27,7 @@ spec:
               mountPath: /var/helix
       containers:
         - name: backend
-          image: harbor.oalite.com/devops/helix:20261109-1
+          image: harbor.oalite.com/devops/helix:20261215-3
           imagePullPolicy: IfNotPresent
           workingDir: /var/helix
           ports:
@@ -38,6 +38,27 @@ spec:
                 name: helix
             - secretRef:
                 name: helix
+          env:
+            - name: WORK_WECHAT_ARCHIVE_ENABLED
+              value: "true"
+            - name: WORK_WECHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: helix-archive
+                  key: WORK_WECHAT_ID
+            - name: WORK_WECHAT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: helix-archive
+                  key: WORK_WECHAT_SECRET_KEY
+            - name: WORK_WECHAT_PRIVATE_KEY
+              value: /var/helix/secrets/wecom-private.pem
+            - name: WORK_WECHAT_ARCHIVE_LIBRARY
+              value: /var/helix/sdk/libWeWorkFinanceSdk_C.so
+            - name: WORK_WECHAT_ARCHIVE_CERT
+              value: /etc/ssl/certs/ca-certificates.crt
+            - name: WORK_WECHAT_ARCHIVE_DB
+              value: /var/helix/wecom-archive.db
           startupProbe:
             httpGet:
               path: /api/health
@@ -62,8 +83,11 @@ spec:
             - name: data
               mountPath: /root/.agentkit
               subPath: agentkit/backend
+            - name: archive-key
+              mountPath: /var/helix/secrets
+              readOnly: true
         - name: web
-          image: harbor.oalite.com/devops/helix-web:20261109-1
+          image: harbor.oalite.com/devops/helix-web:20261214-1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -84,3 +108,9 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: helix-data
+        - name: archive-key
+          secret:
+            secretName: helix-archive
+            items:
+              - key: private.pem
+                path: wecom-private.pem

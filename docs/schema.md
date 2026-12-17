@@ -149,7 +149,7 @@ Helix 只替换这两个标记之间的文字。标记外面的正文保持原�
 
 ### issue_edge
 
-子 issue 的归属和依赖写在 workspace 根目录的 `board.yaml`。看板读这份文件：`main` 是主 issue，`children` 是子 issue，`edges` 从前置指向后继。没有出现在任何 `children` 里的 issue 自己就是一条任务。需要契约时 `contract_ref` 是相对仓库根的路径。
+子 issue 的归属和依赖写在 workspace 根目录的 `board.yaml`。看板读这份文件：`main` 是主 issue，`children` 是子 issue，`edges` 从前置指向后继。没有出现在任何 `children` 里的 issue 自己就是一条任务。需要契约时 `contract_ref` 是相对仓库根的路径。`debug_env` 是这条任务的调试环境地址，http 或 https。界面上点这个地址会在新标签打开。没有写就是还没有。子 issue 上的地址记在它所属的主任务。
 
 下面这张表是同一份关系的库内副本。
 

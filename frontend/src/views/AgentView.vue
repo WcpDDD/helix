@@ -9,7 +9,6 @@ import {
   type AgentRecord,
   type SkillEntry,
 } from '@/api/client'
-import { renderMarkdown } from '@/markdown'
 import { agentTagGroups } from '@/data/agentTags'
 import { useProjectStore } from '@/stores/projects'
 
@@ -40,7 +39,6 @@ const preview = ref(false)
 const pickerOpen = ref(false)
 const pickerEl = ref<HTMLElement | null>(null)
 
-const html = computed(() => renderMarkdown(body.value))
 const available = computed(() => catalog.value.filter((skill) => !skills.value.includes(skill.path)))
 const grouped = computed(() =>
   layers.map((layer) => ({
@@ -314,7 +312,7 @@ async function remove() {
           placeholder="写下这个 agent 怎么工作、什么时候用、不要做什么。"
           @input="saved = false"
         />
-        <article v-else class="preview md" v-html="html" />
+        <article v-else class="preview md" v-md="body" />
         <div class="actions">
           <button type="button" class="save" :disabled="saving || !name.trim()" @click="save">
             {{ saving ? '正在保存' : '保存' }}

@@ -45,12 +45,25 @@ class WorkspaceSpecServiceTest {
 	}
 
 	@Test
-	void refusesWhenNoWorkerIsAlive() {
+	void anIssueWithoutAWorkerHasNoSpec() {
 		AgentSessionRepository sessions = mock(AgentSessionRepository.class);
 		when(sessions.findByProjectIdAndIssueNumberOrderByAgentIdAsc(1L, 321)).thenReturn(List.of());
 
-		assertThatThrownBy(() -> new WorkspaceSpecService(sessions, mock(WorkerRegistry.class), mock(WorkerConversationClient.class))
-				.checkout(1L, 321))
+		SpecCheckout checkout = new WorkspaceSpecService(sessions, mock(WorkerRegistry.class), mock(WorkerConversationClient.class))
+				.checkout(1L, 321);
+
+		assertThat(checkout.files()).isEmpty();
+	}
+
+	@Test
+	void refusesWhenTheBoundWorkerIsGone() {
+		AgentSessionRepository sessions = mock(AgentSessionRepository.class);
+		WorkerRegistry registry = mock(WorkerRegistry.class);
+		when(sessions.findByProjectIdAndIssueNumberOrderByAgentIdAsc(1L, 321))
+				.thenReturn(List.of(new AgentSessionEntity(1L, 321, "developer", "worker-local")));
+		when(registry.live("worker-local")).thenReturn(Optional.empty());
+
+		assertThatThrownBy(() -> new WorkspaceSpecService(sessions, registry, mock(WorkerConversationClient.class)).checkout(1L, 321))
 				.hasMessageContaining("还没有存活的 worker");
 	}
 

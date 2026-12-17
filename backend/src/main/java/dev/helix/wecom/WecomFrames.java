@@ -59,11 +59,24 @@ final class WecomFrames {
 			return new Frame(root.path("cmd").asText(""), root.path("headers").path("req_id").asText(""), errcode,
 					root.path("errmsg").asText(""), body.path("msgid").asText(""), body.path("msgtype").asText(""),
 					body.path("event").path("eventtype").asText(""), body.path("from").path("userid").asText(""),
-					body.path("text").path("content").asText(""));
+					body.path("text").path("content").asText(""), body.path("chatid").asText(""),
+					body.path("chattype").asText(""));
 		}
 		catch (RuntimeException exception) {
-			return new Frame("", "", null, "", "", "", "", "", "");
+			return new Frame("", "", null, "", "", "", "", "", "", "", "");
 		}
+	}
+
+	static String push(String reqId, String chatId, String markdown) {
+		ObjectNode root = JSON.createObjectNode();
+		root.put("cmd", "aibot_send_msg");
+		root.putObject("headers").put("req_id", reqId);
+		ObjectNode body = root.putObject("body");
+		body.put("chatid", chatId);
+		body.put("chat_type", 2);
+		body.put("msgtype", "markdown");
+		body.putObject("markdown").put("content", markdown == null ? "" : markdown);
+		return JSON.writeValueAsString(root);
 	}
 
 	static String question(String content) {
@@ -80,7 +93,7 @@ final class WecomFrames {
 	}
 
 	record Frame(String cmd, String reqId, Integer errcode, String errmsg, String msgId, String msgType, String eventType,
-			String userId, String content) {
+			String userId, String content, String chatId, String chatType) {
 	}
 
 }

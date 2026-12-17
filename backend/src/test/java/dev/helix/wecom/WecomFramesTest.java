@@ -3,6 +3,8 @@ package dev.helix.wecom;
 import java.util.ArrayList;
 import java.util.List;
 
+import dev.helix.auth.GitlabUser;
+
 import org.junit.jupiter.api.Test;
 
 import tools.jackson.databind.JsonNode;
@@ -55,7 +57,8 @@ class WecomFramesTest {
 	void routerAnswersTextOnceAndWelcomesOnEnter() {
 		List<String> asked = new ArrayList<>();
 		List<String> sent = new ArrayList<>();
-		WecomRouter router = new WecomRouter((reqId, userId, question) -> asked.add(reqId + "\n" + userId + "\n" + question));
+		WecomRouter router = new WecomRouter(
+				(reqId, userId, chatType, chatId, said) -> asked.add(reqId + "\n" + userId + "\n" + WecomFrames.question(said)));
 		WecomFrames.Frame text = WecomFrames.read("""
 				{"cmd":"aibot_msg_callback","headers":{"req_id":"r1"},"body":{"msgid":"m1","from":{"userid":"zhangsan"},"msgtype":"text","text":{"content":"这个接口 500"}}}
 				""");
@@ -73,6 +76,36 @@ class WecomFramesTest {
 		assertThat(asked).containsExactly("r1\nzhangsan\n这个接口 500");
 		assertThat(sent).hasSize(1);
 		assertThat(sent.get(0)).contains("aibot_respond_welcome_msg");
+	}
+
+	@Test
+	void groupMessageRemembersTheChatAndPushTargetsThatGroup() {
+		List<String> groups = new ArrayList<>();
+		WecomRouter router = new WecomRouter((reqId, userId, chatType, chatId, said) -> {
+		}, groups::add);
+		router.accept(WecomFrames.read("""
+				{"cmd":"aibot_msg_callback","headers":{"req_id":"r1"},"body":{"msgid":"m9","chatid":"wrROOM","chattype":"group","from":{"userid":"zhangsan"},"msgtype":"text","text":{"content":"hi"}}}
+				"""), ignored -> {
+		});
+		JsonNode frame = json.readTree(WecomFrames.push("req-9", "wrROOM", "结果在这"));
+
+		assertThat(groups).containsExactly("wrROOM");
+		assertThat(frame.path("cmd").asText()).isEqualTo("aibot_send_msg");
+		assertThat(frame.path("body").path("chatid").asText()).isEqualTo("wrROOM");
+		assertThat(frame.path("body").path("chat_type").asInt()).isEqualTo(2);
+		assertThat(frame.path("body").path("markdown").path("content").asText()).isEqualTo("结果在这");
+	}
+
+	@Test
+	void groupSessionIsNotTheSendersPersonalSessionAndNamesTheSender() {
+		GitlabUser room = WecomIdentity.room("wrROOM");
+		GitlabUser person = new GitlabUser(WecomIdentity.externalId("woABCDEF"), "chenxinpei", "陈鑫培", "");
+
+		assertThat(room.id()).isNotEqualTo(person.id());
+		assertThat(room.username()).isEqualTo("room:wrROOM");
+		assertThat(WecomIdentity.room("wrROOM").id()).isEqualTo(room.id());
+		assertThat(WecomIdentity.speaker("woABCDEF", person.username(), person.name())).isEqualTo("当前发送人：陈鑫培（chenxinpei，woABCDEF）");
+		assertThat(WecomIdentity.speaker("woABCDEF", "woABCDEF", "woABCDEF")).isEqualTo("当前发送人：woABCDEF");
 	}
 
 	@Test

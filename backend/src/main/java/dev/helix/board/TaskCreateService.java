@@ -32,7 +32,7 @@ public class TaskCreateService {
 	}
 
 	public CreatedIssue create(String accessToken, ProjectEntity project, String title, String kind,
-			Map<String, String> fields, List<String> attachments, boolean delegate, String author) {
+			Map<String, String> fields, List<String> attachments, boolean delegate, String author, String triggeredBy) {
 		String heading = title == null ? "" : title.strip();
 		if (heading.isEmpty()) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "要写标题。");
@@ -54,7 +54,7 @@ public class TaskCreateService {
 					project.getGitRepo(), heading, description, labels);
 			issueLists.insert(project.getId(), new GitlabIssueClient.IssueHead(created.iid(), heading, description,
 					author == null ? "" : author, "", "opened", labels));
-			boards.record(project, accessToken, created.iid(), author, null);
+			boards.record(project, created.iid(), author, null, triggeredBy);
 			if (delegate) {
 				proposals.hand(project, created.iid());
 			}

@@ -25,6 +25,10 @@ public class WorkerConversationClient {
 		return exchange("POST", address, path, body, Duration.ofSeconds(30));
 	}
 
+	public Exchange put(URI address, String path, String body) {
+		return exchange("PUT", address, path, body, Duration.ofSeconds(30));
+	}
+
 	public void pipe(URI address, String path, OutputStream out) throws IOException {
 		HttpRequest request = HttpRequest.newBuilder(endpoint(address, path))
 				.timeout(Duration.ofMinutes(15))
@@ -57,9 +61,14 @@ public class WorkerConversationClient {
 
 	private Exchange exchange(String method, URI address, String path, String body, Duration timeout) {
 		HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint(address, path)).timeout(timeout);
-		if ("POST".equals(method)) {
+		if ("POST".equals(method) || "PUT".equals(method)) {
 			builder.header("Content-Type", "application/json");
-			builder.POST(HttpRequest.BodyPublishers.ofString(body == null ? "" : body));
+			if ("PUT".equals(method)) {
+				builder.PUT(HttpRequest.BodyPublishers.ofString(body == null ? "" : body));
+			}
+			else {
+				builder.POST(HttpRequest.BodyPublishers.ofString(body == null ? "" : body));
+			}
 		}
 		else {
 			builder.GET();

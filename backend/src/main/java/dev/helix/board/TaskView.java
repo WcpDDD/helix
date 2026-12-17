@@ -17,15 +17,17 @@ public record TaskView(
 		List<ChildIssueView> issues,
 		List<EdgeView> edges,
 		LocalDate releaseOn,
-		List<String> owners) {
+		List<String> owners,
+		String debugEnv) {
 
 	public TaskView {
 		owners = owners == null ? List.of() : List.copyOf(owners);
+		debugEnv = debugEnv == null ? "" : debugEnv;
 	}
 
 	public TaskView release(LocalDate releaseOn) {
 		return new TaskView(code, description, owner, status, stage, hitl, startedAt, expectedEndAt, finishedAt, issue,
-				issues, edges, releaseOn, owners);
+				issues, edges, releaseOn, owners, debugEnv);
 	}
 
 	public record IssueSummary(

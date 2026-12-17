@@ -90,7 +90,8 @@ public class TaskBoardService {
 					children,
 					edges,
 					null,
-					ownerNames(issue.getOwner().getDisplayName())));
+					ownerNames(issue.getOwner().getDisplayName()),
+					board.debugEnvOf(number)));
 		}
 		views.sort(Comparator.comparingInt((TaskView view) -> Integer.parseInt(view.code())).reversed());
 		ProjectEntity project = issueRows.get(0).getProject();
@@ -196,7 +197,7 @@ public class TaskBoardService {
 		}
 		return new TaskView(Integer.toString(number), titleOf(number, head), owners.isEmpty() ? "" : owners.get(0),
 				status, stage, hitl(head), null, null, null, summaryFromHead(project, number, head, creator), children,
-				edges, null, owners);
+				edges, null, owners, board.debugEnvOf(number));
 	}
 
 	private TaskView.IssueSummary summary(IssueEntity issue, Map<Long, List<TaskView.MergeRequestView>> requests,

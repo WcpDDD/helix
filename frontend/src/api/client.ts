@@ -390,6 +390,55 @@ export async function fetchObserveRuns(): Promise<ObserveRun[]> {
   return response.json() as Promise<ObserveRun[]>
 }
 
+export interface DocsMcp {
+  path: string
+  token: string
+  configured: boolean
+  protocol: string
+  tool: string
+  instructions: string
+  featureFields: string[]
+  bugFields: string[]
+  example: string
+}
+
+export interface ApiDocs {
+  mcp: DocsMcp
+  openapi: unknown
+}
+
+export async function fetchDocs(): Promise<ApiDocs> {
+  const response = await fetch('/api/docs')
+  if (!response.ok) await observeError(response, '接口文档没有读到。')
+  return response.json() as Promise<ApiDocs>
+}
+
+export async function downloadSkill(): Promise<void> {
+  const response = await fetch('/api/docs/skill.zip')
+  if (!response.ok) await observeError(response, 'Skill 没有下载到。')
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'helix-openapi.zip'
+  document.body.append(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
+export async function stopObserveRun(run: ObserveRun): Promise<void> {
+  const query = new URLSearchParams({
+    place: run.place,
+    worker: run.workerId,
+    issue: String(run.issue),
+    agent: run.agent,
+    sessionId: run.sessionId,
+  })
+  const response = await fetch(`/api/observe/runs/stop?${query}`, { method: 'POST' })
+  if (!response.ok) await observeError(response, '会话没有终止。')
+}
+
 export async function fetchObserveDetail(run: ObserveRun): Promise<ObserveDetail> {
   const query = new URLSearchParams({
     place: run.place,
@@ -453,6 +502,7 @@ export interface ConversationItem {
   status: 'done' | 'running' | 'failed'
   createdAt: number
   preview: string
+  sessionId?: string
 }
 
 export interface ConversationPart {
@@ -472,6 +522,7 @@ export interface ConversationMessage {
   status: 'done' | 'running' | 'failed'
   createdAt: number
   parts: ConversationPart[]
+  sessionId?: string
 }
 
 export interface ConversationPage {
@@ -488,6 +539,31 @@ export interface ConversationFile {
 
 export function fetchConversations(number: string, before?: number): Promise<ConversationPage> {
   return fetchAgentConversations(number, '', before)
+}
+
+export interface WorkSessionRecord {
+  id: string
+  openedAt: number
+  current: boolean
+}
+
+export function fetchWorkSessions(number: string, name: string): Promise<WorkSessionRecord[]> {
+  return getJson<{ sessions: WorkSessionRecord[] }>(
+    `/api/issues/${encodeURIComponent(number)}/agents/${encodeURIComponent(name)}/work-sessions`,
+  ).then((body) => body.sessions ?? [])
+}
+
+export async function openWorkSession(number: string, name: string): Promise<WorkSessionRecord[]> {
+  const response = await fetch(`/api/issues/${encodeURIComponent(number)}/agents/${encodeURIComponent(name)}/work-sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+  if (!response.ok) {
+    throw new Error(await failureDetail(response, '新会话没有打开。'))
+  }
+  const body = (await response.json()) as { sessions?: WorkSessionRecord[] }
+  return body.sessions ?? []
 }
 
 export function fetchAgentConversations(number: string, name: string, before?: number): Promise<ConversationPage> {
@@ -507,14 +583,23 @@ export function fetchAgentConversation(number: string, name: string, seq: number
   return getJson<ConversationMessage>(path)
 }
 
-export async function sendConversation(number: string, text: string, files: string[] = []): Promise<{
+export async function sendConversation(
+  number: string,
+  text: string,
+  files: Array<string | { path: string; name: string }> = [],
+): Promise<{
   user: ConversationMessage
   assistant: ConversationMessage
 }> {
   return sendAgentConversation(number, '', text, files)
 }
 
-export async function sendAgentConversation(number: string, name: string, text: string, files: string[] = []): Promise<{
+export async function sendAgentConversation(
+  number: string,
+  name: string,
+  text: string,
+  files: Array<string | { path: string; name: string }> = [],
+): Promise<{
   user: ConversationMessage
   assistant: ConversationMessage
 }> {
@@ -682,11 +767,19 @@ export async function transitionTask(
       ...(owners && owners.length > 0 ? { owners } : {}),
     }),
   })
-  if (response.status !== 200 && response.status !== 409) {
-    throw new Error(`${response.status}`)
+  const body = (await response.json().catch(() => null)) as {
+    status?: TaskStatus | number
+    stage?: TaskStage
+    releaseOn?: string | null
+    message?: string
+  } | null
+  if (response.status === 409 && body && typeof body.status === 'string' && typeof body.stage === 'string') {
+    return { status: body.status, stage: body.stage, synced: false, releaseOn: body.releaseOn ?? null }
   }
-  const body = (await response.json()) as { status: TaskStatus; stage: TaskStage; releaseOn?: string | null }
-  return { status: body.status, stage: body.stage, synced: response.status === 200, releaseOn: body.releaseOn ?? null }
+  if (response.status !== 200 || !body || typeof body.status !== 'string' || typeof body.stage !== 'string') {
+    throw new Error(body && typeof body.message === 'string' && body.message ? body.message : '主 issue 没有改成。')
+  }
+  return { status: body.status, stage: body.stage, synced: true, releaseOn: body.releaseOn ?? null }
 }
 
 export async function saveOwners(code: string, owners: string[]): Promise<string[]> {
@@ -700,6 +793,31 @@ export async function saveOwners(code: string, owners: string[]): Promise<string
   }
   const body = (await response.json()) as { owners?: string[] }
   return body.owners ?? []
+}
+
+export async function markTaskShipped(code: string): Promise<{ status: string; stage: string }> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(code)}/ship`, { method: 'POST' })
+  const body = (await response.json().catch(() => null)) as {
+    status?: string
+    stage?: string
+    detail?: string
+    message?: string
+  } | null
+  if (!response.ok || !body?.status || !body.stage) {
+    const message = body?.detail || body?.message
+    if (response.status === 403) throw new Error(message || '只有维护者可以标为已上线。')
+    throw new Error(message || '没有标成已上线。')
+  }
+  return { status: body.status, stage: body.stage }
+}
+
+export async function deleteTask(code: string): Promise<void> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(code)}`, { method: 'DELETE' })
+  if (response.status === 204 || response.ok) return
+  const body = (await response.json().catch(() => null)) as { detail?: string; message?: string } | null
+  const message = body?.detail || body?.message
+  if (response.status === 403) throw new Error(message || '只有这个项目的维护者可以删除任务。')
+  throw new Error(message || '任务没有删掉。')
 }
 
 export async function scheduleRelease(code: string, releaseOn: string): Promise<string> {
@@ -752,11 +870,15 @@ export async function stopGoal(number: string): Promise<void> {
   await readGoal(response)
 }
 
-export async function confirmHitl(number: string, text: string): Promise<GoalStatus> {
+export async function confirmHitl(
+  number: string,
+  text: string,
+  files: { path: string; name: string }[] = [],
+): Promise<GoalStatus> {
   const response = await fetch(`/api/issues/${encodeURIComponent(number)}/hitl`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, files }),
   })
   return readGoal(response)
 }
@@ -851,6 +973,138 @@ export async function fetchScheduleLog(name: string): Promise<{ name: string; by
     throw new Error('调度日志没有读到。')
   }
   return response.json() as Promise<{ name: string; bytes: number; records: ScheduleRecord[] }>
+}
+
+export interface DutyRecord {
+  id: number
+  name: string
+  enabled: boolean
+  kind: 'interval' | 'daily' | 'weekly'
+  everyMinutes: number
+  clock: string
+  weekday: number | null
+  nextRun: string
+  gateAgent: string
+  gatePrompt: string
+  mode: 'prompt' | 'goal'
+  executorAgent: string
+  prompt: string
+  goal: string
+  managerPersona: string
+  outputChannel: string
+  outputTargets: string[]
+  archiveScope: 'off' | 'buckets' | 'all'
+  archiveBuckets: string[]
+  archiveCursor: string
+}
+
+export interface DutyDraft {
+  name: string
+  enabled: boolean
+  kind: 'interval' | 'daily' | 'weekly'
+  everyMinutes: number
+  clock: string
+  weekday: number | null
+  gateAgent: string
+  gatePrompt: string
+  mode: 'prompt' | 'goal'
+  executorAgent: string
+  prompt: string
+  goal: string
+  managerPersona: string
+  outputChannel: string
+  outputTargets: string[]
+  archiveScope: 'off' | 'buckets' | 'all'
+  archiveBuckets: string[]
+}
+
+export interface DutyRun {
+  id: number
+  status: string
+  startedAt: string
+  finishedAt: string
+  gateMet: boolean
+  gateReason: string
+  gateNotes: string
+  output: string
+  error: string
+  delivery: string
+}
+
+export interface ArchiveBucket {
+  key: string
+  kind: string
+  name: string
+  messages: number
+  latestAt: string
+}
+
+export interface OutputTarget {
+  id: string
+  name: string
+}
+
+export interface OutputChannel {
+  id: string
+  label: string
+  note: string
+  targets: OutputTarget[]
+}
+
+async function dutyError(response: Response, fallback: string): Promise<never> {
+  const body = await response.json().catch(() => null) as { message?: string } | null
+  throw new Error(body?.message || fallback)
+}
+
+export function fetchArchiveBuckets(): Promise<ArchiveBucket[]> {
+  return fetch('/api/archive/buckets').then(async (response) => {
+    if (!response.ok) return dutyError(response, '时序桶没有读到。')
+    return response.json() as Promise<ArchiveBucket[]>
+  })
+}
+
+export function fetchOutputChannels(): Promise<OutputChannel[]> {
+  return fetch('/api/output-channels').then(async (response) => {
+    if (!response.ok) return dutyError(response, '输出渠道没有读到。')
+    return response.json() as Promise<OutputChannel[]>
+  })
+}
+
+export function fetchDuties(): Promise<DutyRecord[]> {
+  return fetch('/api/duties').then(async (response) => {
+    if (!response.ok) return dutyError(response, '定时任务没有读到。')
+    return response.json() as Promise<DutyRecord[]>
+  })
+}
+
+export function saveDuty(draft: DutyDraft, id?: number): Promise<DutyRecord> {
+  return fetch(id == null ? '/api/duties' : `/api/duties/${id}`, {
+    method: id == null ? 'POST' : 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(draft),
+  }).then(async (response) => {
+    if (!response.ok) return dutyError(response, '定时任务没有保存。')
+    return response.json() as Promise<DutyRecord>
+  })
+}
+
+export function deleteDuty(id: number): Promise<void> {
+  return fetch(`/api/duties/${id}`, { method: 'DELETE' }).then(async (response) => {
+    if (!response.ok) return dutyError(response, '定时任务没有删除。')
+  })
+}
+
+export function fetchDutyRuns(id: number): Promise<DutyRun[]> {
+  return fetch(`/api/duties/${id}/runs`).then(async (response) => {
+    if (!response.ok) return dutyError(response, '运行记录没有读到。')
+    return response.json() as Promise<DutyRun[]>
+  })
+}
+
+export function runDuty(id: number): Promise<void> {
+  return fetch(`/api/duties/${id}/run`, { method: 'POST' }).then(async (response) => {
+    if (!response.ok) return dutyError(response, '这一轮没有启动。')
+  })
 }
 
 export interface GitlabUser {

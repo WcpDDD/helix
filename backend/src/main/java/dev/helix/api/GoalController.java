@@ -1,5 +1,7 @@
 package dev.helix.api;
 
+import java.util.List;
+
 import dev.helix.auth.AuthController;
 import dev.helix.auth.GitlabSessionToken;
 import dev.helix.board.CurrentProject;
@@ -58,7 +60,8 @@ public class GoalController {
 	public GoalView confirm(@PathVariable int number, @RequestBody GoalRequest request, HttpSession session) {
 		ProjectEntity project = currentProject.resolve(session);
 		String text = request == null ? "" : request.text();
-		return goals.confirm(tokens.require(session), project, number, text);
+		List<GoalService.AttachedFile> files = request == null || request.files() == null ? List.of() : request.files();
+		return goals.confirm(tokens.require(session), project, number, text, files);
 	}
 
 	@DeleteMapping("/{number}/hitl")
@@ -67,7 +70,7 @@ public class GoalController {
 		return goals.release(tokens.require(session), project, number);
 	}
 
-	public record GoalRequest(String text) {
+	public record GoalRequest(String text, List<GoalService.AttachedFile> files) {
 	}
 
 }

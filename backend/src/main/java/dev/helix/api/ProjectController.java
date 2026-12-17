@@ -80,23 +80,23 @@ public class ProjectController {
 	@GetMapping("/projects/current/work")
 	public WorkSnapshot work(HttpServletRequest http) {
 		requireUser(http);
-		return workspaces.status(currentProject.resolve(http.getSession(false)), tokens.require(http.getSession(false)));
+		return workspaces.status(currentProject.resolve(http.getSession(false)), workspaces.serverToken());
 	}
 
 	@PostMapping("/projects/current/work/pull")
 	public WorkSnapshot pull(HttpServletRequest http) {
 		requireUser(http);
 		ProjectEntity project = currentProject.resolve(http.getSession(false));
-		workspaces.requestPull(project, tokens.require(http.getSession(false)));
-		return workspaces.status(project, tokens.require(http.getSession(false)));
+		workspaces.requestPull(project, workspaces.serverToken());
+		return workspaces.status(project, workspaces.serverToken());
 	}
 
 	@PostMapping("/projects/current/work/push")
 	public WorkSnapshot push(HttpServletRequest http) {
 		requireUser(http);
 		ProjectEntity project = currentProject.resolve(http.getSession(false));
-		workspaces.requestPush(project, tokens.require(http.getSession(false)));
-		return workspaces.status(project, tokens.require(http.getSession(false)));
+		workspaces.requestPush(project, workspaces.serverToken(), user(http.getSession(false)).username(), "手动推送");
+		return workspaces.status(project, workspaces.serverToken());
 	}
 
 	@PutMapping("/projects/current")
@@ -104,7 +104,7 @@ public class ProjectController {
 		requireUser(http);
 		long id = request == null ? 0 : request.id();
 		ProjectEntity project = projects.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
-		workspaces.prepare(project, tokens.require(http.getSession(false)));
+		workspaces.prepare(project, workspaces.serverToken());
 		return ProjectService.view(currentProject.select(http.getSession(true), id));
 	}
 
@@ -116,7 +116,7 @@ public class ProjectController {
 		Project created = workspace.create(name, path, tokens.require(http.getSession(false)));
 		ProjectEntity project = projects.findById(created.id())
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
-		workspaces.prepare(project, tokens.require(http.getSession(false)));
+		workspaces.prepare(project, workspaces.serverToken());
 		currentProject.select(http.getSession(true), created.id());
 		return created;
 	}

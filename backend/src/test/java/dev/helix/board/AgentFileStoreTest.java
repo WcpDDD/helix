@@ -83,16 +83,17 @@ class AgentFileStoreTest {
 		assertThat(jdbc.queryForObject("select count(*) from agent", Number.class).intValue()).isZero();
 
 		AgentService service = new AgentService(repository);
-		var created = service.create(project, new AgentDraft("review", "先这样。", List.of("skills/review/SKILL.md"), "reviewer"));
+		var created = service.create(project, new AgentDraft("review", "先这样。", List.of("skills/review/SKILL.md"), "reviewer"),
+				"tester");
 		assertThat(created.name()).isEqualTo("review");
 		assertThat(Files.readString(repo.resolve("agents/review/agent.md"))).contains("tag: reviewer").contains("scope: task");
 
-		var renamed = service.update(project, "review", new AgentDraft("复审", "改过了。", List.of(), null));
+		var renamed = service.update(project, "review", new AgentDraft("复审", "改过了。", List.of(), null), "tester");
 		assertThat(renamed.name()).isEqualTo("复审");
 		assertThat(repo.resolve("agents/review")).doesNotExist();
 		assertThat(Files.readString(repo.resolve("agents/复审/agent.md"))).contains("改过了。").doesNotContain("id:");
 
-		service.delete(project, "proposal");
+		service.delete(project, "proposal", "tester");
 		assertThat(repo.resolve("agents/proposal")).doesNotExist();
 		assertThat(repository.findByProject_IdAndName(4L, "复审")).isPresent();
 	}

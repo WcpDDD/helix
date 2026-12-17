@@ -19,6 +19,17 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5174,
     proxy: {
+      '/mcp': {
+        target: 'http://127.0.0.1:8081',
+        timeout: 0,
+        proxyTimeout: 0,
+      },
+      '/code': {
+        target: 'http://127.0.0.1:8092',
+        ws: true,
+        timeout: 0,
+        proxyTimeout: 0,
+      },
       '/api': {
         target: 'http://127.0.0.1:8081',
         timeout: 0,

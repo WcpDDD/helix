@@ -4,7 +4,10 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -25,6 +28,71 @@ public class GitlabRepositoryClient {
 	public String file(String accessToken, String gitHost, String owner, String repo, String path) {
 		String branch = defaultBranch(accessToken, gitHost, owner, repo);
 		return fileAt(accessToken, gitHost, owner, repo, path, branch);
+	}
+
+	public RemoteFile repositoryFile(String accessToken, String gitHost, String owner, String repo, String path) {
+		String origin = origin(gitHost);
+		String project = URLEncoder.encode(owner + "/" + repo, StandardCharsets.UTF_8);
+		String branch = defaultBranch(accessToken, origin, project);
+		try {
+			FilePayload payload = http.get()
+					.uri(URI.create(origin + "/api/v4/projects/" + project + "/repository/files/" + encoded(path) + "?ref="
+							+ encoded(branch)))
+					.header("Authorization", "Bearer " + accessToken)
+					.retrieve()
+					.body(FilePayload.class);
+			if (payload == null) {
+				return new RemoteFile("", branch, "", false);
+			}
+			return new RemoteFile(text(payload), branch, payload.lastCommitId() == null ? "" : payload.lastCommitId(), false);
+		}
+		catch (GitlabIssueException exception) {
+			if (exception.status() == 404) {
+				return new RemoteFile("", branch, "", true);
+			}
+			throw exception;
+		}
+		catch (RestClientException exception) {
+			GitlabIssueException gitlabError = failed(exception);
+			if (gitlabError.status() == 404) {
+				return new RemoteFile("", branch, "", true);
+			}
+			throw gitlabError;
+		}
+	}
+
+	public String commitFile(String accessToken, String gitHost, String owner, String repo, String path, RemoteFile current,
+			String content, String message) {
+		String origin = origin(gitHost);
+		String project = URLEncoder.encode(owner + "/" + repo, StandardCharsets.UTF_8);
+		Map<String, String> body = new LinkedHashMap<>();
+		body.put("branch", current.branch());
+		body.put("content", content);
+		body.put("commit_message", message);
+		if (!current.missing() && current.lastCommitId() != null && !current.lastCommitId().isBlank()) {
+			body.put("last_commit_id", current.lastCommitId());
+		}
+		try {
+			var request = current.missing() ? http.post() : http.put();
+			CommitPayload payload = request.uri(URI.create(origin + "/api/v4/projects/" + project + "/repository/files/"
+					+ encoded(path)))
+					.header("Authorization", "Bearer " + accessToken)
+					.body(body)
+					.retrieve()
+					.body(CommitPayload.class);
+			return payload == null || payload.id() == null ? "" : payload.id();
+		}
+		catch (RestClientException exception) {
+			throw failed(exception);
+		}
+	}
+
+	private static String text(FilePayload payload) {
+		String content = payload.content() == null ? "" : payload.content();
+		if ("base64".equalsIgnoreCase(payload.encoding())) {
+			return new String(Base64.getMimeDecoder().decode(content), StandardCharsets.UTF_8);
+		}
+		return content;
 	}
 
 	public String defaultBranch(String accessToken, String gitHost, String owner, String repo) {
@@ -184,6 +252,13 @@ public class GitlabRepositoryClient {
 
 	@JsonIgnoreProperties(ignoreUnknown = true)
 	private record ProjectPayload(@JsonProperty("default_branch") String defaultBranch) {
+	}
+
+	@JsonIgnoreProperties(ignoreUnknown = true)
+	private record FilePayload(String content, String encoding, @JsonProperty("last_commit_id") String lastCommitId) {
+	}
+
+	public record RemoteFile(String content, String branch, String lastCommitId, boolean missing) {
 	}
 
 	@JsonIgnoreProperties(ignoreUnknown = true)

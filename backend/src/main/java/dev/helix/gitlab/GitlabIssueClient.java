@@ -45,9 +45,10 @@ public class GitlabIssueClient {
 					.header("Authorization", "Bearer " + accessToken)
 					.retrieve()
 					.body(Payload.class);
+			String title = payload == null || payload.title() == null ? "" : payload.title();
 			String description = payload == null || payload.description() == null ? "" : payload.description();
 			List<String> labels = payload == null || payload.labels() == null ? List.of() : List.copyOf(payload.labels());
-			return new IssueDetail(description, labels);
+			return new IssueDetail(title, description, labels);
 		}
 		catch (RestClientException exception) {
 			throw failed(exception);
@@ -98,6 +99,27 @@ public class GitlabIssueClient {
 			ensureLabel(accessToken, origin, project, label);
 		}
 		return postIssue(accessToken, origin, project, title, description, names);
+	}
+
+	public void deleteIssue(String accessToken, String gitHost, String owner, String repo, int iid) {
+		String origin = origin(gitHost);
+		String project = URLEncoder.encode(owner + "/" + repo, StandardCharsets.UTF_8);
+		try {
+			http.delete()
+					.uri(URI.create(origin + "/api/v4/projects/" + project + "/issues/" + iid))
+					.header("Authorization", "Bearer " + accessToken)
+					.retrieve()
+					.toBodilessEntity();
+		}
+		catch (RestClientResponseException exception) {
+			if (exception.getStatusCode().value() == 404) {
+				return;
+			}
+			throw failed(exception);
+		}
+		catch (RestClientException exception) {
+			throw failed(exception);
+		}
 	}
 
 	public UploadedFile upload(String accessToken, String gitHost, String owner, String repo, String filename,
@@ -526,7 +548,7 @@ public class GitlabIssueClient {
 	}
 
 	@JsonIgnoreProperties(ignoreUnknown = true)
-	private record Payload(@JsonProperty("description") String description, List<String> labels) {
+	private record Payload(String title, @JsonProperty("description") String description, List<String> labels) {
 	}
 
 	@JsonIgnoreProperties(ignoreUnknown = true)
@@ -542,7 +564,10 @@ public class GitlabIssueClient {
 	private record Change(@JsonProperty("new_path") String newPath) {
 	}
 
-	public record IssueDetail(String description, List<String> labels) {
+	public record IssueDetail(String title, String description, List<String> labels) {
+		public IssueDetail(String description, List<String> labels) {
+			this("", description, labels);
+		}
 	}
 
 	public record MrDetail(int iid, String title, String state, String sourceBranch, String sha, String pipeline,

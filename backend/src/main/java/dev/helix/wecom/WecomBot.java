@@ -1,5 +1,6 @@
 package dev.helix.wecom;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -15,6 +16,7 @@ import dev.helix.auth.GitlabLoginRepository;
 import dev.helix.auth.GitlabUser;
 import dev.helix.board.ProjectEntity;
 import dev.helix.board.ProjectRepository;
+import dev.helix.wecom.archive.WecomTranscript;
 import dev.helix.work.ProjectWorkspaces;
 
 import org.springframework.http.HttpStatus;
@@ -34,21 +36,35 @@ class WecomBot implements org.springframework.context.SmartLifecycle {
 
 	private final ProjectWorkspaces workspaces;
 
+	private final WecomGateway gateway;
+
+	private final WecomRooms rooms;
+
+	private final WecomTranscript transcript;
+
+	private final WecomContext context;
+
 	private final ExecutorService tasks = Executors.newVirtualThreadPerTaskExecutor();
 
-	private final WecomRouter router = new WecomRouter(this::ask);
+	private final WecomRouter router;
 
 	private WecomLink link;
 
 	private volatile boolean running;
 
 	WecomBot(WecomProperties properties, HomeAgentService home, GitlabLoginRepository logins, ProjectRepository projects,
-			ProjectWorkspaces workspaces) {
+			ProjectWorkspaces workspaces, WecomGateway gateway, WecomRooms rooms, WecomTranscript transcript,
+			WecomContext context) {
 		this.properties = properties;
 		this.home = home;
 		this.logins = logins;
 		this.projects = projects;
 		this.workspaces = workspaces;
+		this.gateway = gateway;
+		this.rooms = rooms;
+		this.transcript = transcript;
+		this.context = context;
+		this.router = new WecomRouter(this::ask, rooms::see, transcript::remember);
 	}
 
 	@Override
@@ -56,7 +72,8 @@ class WecomBot implements org.springframework.context.SmartLifecycle {
 		if (running || !properties.enabled()) {
 			return;
 		}
-		link = new WecomLink(properties.botId().strip(), properties.secret().strip(), router);
+		link = new WecomLink(properties.botId().strip(), properties.secret().strip(), router, transcript::observe);
+		gateway.attach(link);
 		link.start();
 		running = true;
 	}
@@ -65,6 +82,7 @@ class WecomBot implements org.springframework.context.SmartLifecycle {
 	public void stop() {
 		running = false;
 		if (link != null) {
+			gateway.detach(link);
 			link.stop();
 		}
 		tasks.shutdownNow();
@@ -75,25 +93,37 @@ class WecomBot implements org.springframework.context.SmartLifecycle {
 		return running;
 	}
 
-	private void ask(String reqId, String userId, String question) {
-		tasks.submit(() -> answer(reqId, userId, question));
+	private void ask(String reqId, String userId, String chatType, String chatId, String said) {
+		tasks.submit(() -> answer(reqId, userId, chatType, chatId, said));
 	}
 
-	private void answer(String reqId, String wecomUserId, String question) {
+	private void answer(String reqId, String wecomUserId, String chatType, String chatId, String said) {
 		String streamId = UUID.randomUUID().toString().replace("-", "");
 		try {
-			GitlabUser user = user(wecomUserId);
+			GitlabUser sender = user(wecomUserId);
+			boolean group = "group".equals(chatType) && chatId != null && !chatId.isBlank();
+			GitlabUser session = group ? WecomIdentity.room(chatId) : sender;
 			ProjectEntity project = project();
 			if (workspaces.opened(project) == null) {
 				finish(reqId, streamId, "工作区还没准备好。");
 				return;
 			}
 			send(reqId, streamId, "正在看。", false);
-			home.say(project, user, question, List.of());
+			String question = WecomFrames.question(said);
+			WecomContext.Turn turn = context.withRecent(chatType, chatId, said, question);
+			String body = turn.prompt();
+			if (group) {
+				body = WecomIdentity.speaker(wecomUserId, sender.username(), sender.name()) + "\n\n" + body;
+			}
+			List<HomeAgentService.HomeFile> files = new ArrayList<>();
+			for (WecomContext.Attachment attachment : turn.files()) {
+				files.add(new HomeAgentService.HomeFile(attachment.name(), attachment.url()));
+			}
+			home.say(project, session, sender, body, files);
 			String sent = "";
 			long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(9);
 			while (System.nanoTime() < deadline && running) {
-				HomeMessage assistant = assistant(home.read(project, user));
+				HomeMessage assistant = assistant(home.read(project, session));
 				if (assistant == null) {
 					break;
 				}

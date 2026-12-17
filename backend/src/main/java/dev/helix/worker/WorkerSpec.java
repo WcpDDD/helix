@@ -38,19 +38,71 @@ public final class WorkerSpec {
 		body.put("branch", branch);
 		body.put("commit", commit);
 		ArrayNode files = body.putArray("files");
-		if (SpecNames.changeBranch(branch)) {
-			String directory = SpecNames.directory(branch);
-			Path start = space.resolve(directory).normalize();
-			if (!start.startsWith(space)) {
-				return new WorkerSessions.Result(400, "{\"detail\":\"规范名不能用。\"}");
-			}
-			for (String relative : markdownUnder(space, start)) {
-				ObjectNode file = files.addObject();
-				file.put("path", relative);
-				file.put("markdown", read(space.resolve(relative)));
-			}
+		Path start = space.resolve(SpecNames.directory(issueNumber)).normalize();
+		if (!start.startsWith(space)) {
+			return new WorkerSessions.Result(400, "{\"detail\":\"规范名不能用。\"}");
+		}
+		for (String relative : markdownUnder(space, start)) {
+			ObjectNode file = files.addObject();
+			file.put("path", relative);
+			file.put("markdown", read(space.resolve(relative)));
 		}
 		return new WorkerSessions.Result(200, json.writeValueAsString(body));
+	}
+
+	public WorkerSessions.Result write(int issueNumber, String body) {
+		if (issueNumber <= 0) {
+			return new WorkerSessions.Result(400, "{\"detail\":\"issue 编号不对。\"}");
+		}
+		Path base = root.toAbsolutePath().normalize();
+		Path space = base.resolve("issue-" + issueNumber).normalize();
+		if (!space.startsWith(base) || !Files.isDirectory(space.resolve(".git"))) {
+			return new WorkerSessions.Result(404, "{\"detail\":\"这张 issue 还没有工作区。\"}");
+		}
+		List<Written> written;
+		try {
+			written = files(body);
+		}
+		catch (IllegalArgumentException exception) {
+			return new WorkerSessions.Result(400, "{\"detail\":\"" + escape(exception.getMessage()) + "\"}");
+		}
+		Path start = space.resolve(SpecNames.directory(issueNumber)).normalize();
+		if (!start.startsWith(space)) {
+			return new WorkerSessions.Result(400, "{\"detail\":\"规范名不能用。\"}");
+		}
+		try {
+			Files.createDirectories(start);
+			for (Written file : written) {
+				Path target = start.resolve(file.path()).normalize();
+				if (!target.startsWith(start)) {
+					return new WorkerSessions.Result(400, "{\"detail\":\"规格文件要是这个目录里的 markdown。\"}");
+				}
+				Files.createDirectories(target.getParent());
+				Files.writeString(target, file.markdown());
+			}
+			git(space, "add", "--", SpecNames.directory(issueNumber));
+			if (cached(space)) {
+				git(space, "-c", "user.name=Helix", "-c", "user.email=helix@localhost", "commit", "-m",
+						"写入任务 #" + issueNumber + " 的规格");
+			}
+		}
+		catch (IOException exception) {
+			return new WorkerSessions.Result(500, "{\"detail\":\"规格没有写上。\"}");
+		}
+		catch (WorkspaceException exception) {
+			return new WorkerSessions.Result(500, "{\"detail\":\"规格没有写上。\"}");
+		}
+		return read(issueNumber);
+	}
+
+	private static boolean cached(Path space) {
+		try {
+			git(space, "diff", "--cached", "--quiet");
+			return false;
+		}
+		catch (WorkspaceException exception) {
+			return true;
+		}
 	}
 
 	private static String shortCommit(String sha) {
@@ -82,6 +134,40 @@ public final class WorkerSpec {
 		catch (IOException exception) {
 			throw new WorkspaceException("规格没有读到。");
 		}
+	}
+
+	private static List<Written> files(String body) {
+		tools.jackson.databind.JsonNode node;
+		try {
+			node = new JsonMapper().readTree(body == null ? "" : body);
+		}
+		catch (RuntimeException exception) {
+			throw new IllegalArgumentException("规格要给出 files。");
+		}
+		tools.jackson.databind.JsonNode listed = node.path("files");
+		if (!listed.isArray() || listed.isEmpty()) {
+			throw new IllegalArgumentException("规格要给出 files。");
+		}
+		List<Written> files = new ArrayList<>();
+		for (tools.jackson.databind.JsonNode file : listed) {
+			String path = file.path("path").asString("").strip();
+			if (path.isEmpty() || path.indexOf('\\') >= 0 || path.startsWith("/") || path.contains("..")
+					|| !path.endsWith(".md")) {
+				throw new IllegalArgumentException("规格文件要是这个目录里的 markdown。");
+			}
+			if (!file.has("markdown") || !file.get("markdown").isString()) {
+				throw new IllegalArgumentException("规格正文要写在 markdown 里。");
+			}
+			files.add(new Written(path, file.get("markdown").asString()));
+		}
+		return List.copyOf(files);
+	}
+
+	private static String escape(String message) {
+		return message.replace("\\", "\\\\").replace("\"", "\\\"");
+	}
+
+	private record Written(String path, String markdown) {
 	}
 
 	private static String git(Path directory, String... args) {

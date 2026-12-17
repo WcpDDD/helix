@@ -1,6 +1,7 @@
 package dev.helix.api;
 
 import java.util.List;
+import java.util.Map;
 
 import dev.helix.auth.AuthController;
 import dev.helix.auth.GitlabSessionToken;
@@ -14,6 +15,7 @@ import dev.helix.observe.ObserveService.RunDetail;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -44,6 +46,14 @@ public class ObserveController {
 	@GetMapping("/runs")
 	public List<RunCard> runs(HttpSession session) {
 		return observe.runs(permit(session));
+	}
+
+	@PostMapping("/runs/stop")
+	public Map<String, Boolean> stop(@RequestParam String place, @RequestParam(required = false) String worker,
+			@RequestParam(defaultValue = "0") int issue, @RequestParam(required = false) String agent,
+			@RequestParam(required = false) String sessionId, HttpSession session) {
+		observe.stop(permit(session), place, worker, issue, agent, sessionId);
+		return Map.of("stopped", true);
 	}
 
 	@GetMapping("/runs/open")

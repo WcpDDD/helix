@@ -11,6 +11,7 @@ import dev.helix.board.ProjectEntity;
 import dev.helix.board.SpecCheckout;
 import dev.helix.board.TaskBoardService;
 import dev.helix.board.TaskCreateService;
+import dev.helix.board.TaskDeleteService;
 import dev.helix.board.TaskStatusService;
 import dev.helix.board.TaskView;
 import dev.helix.board.WorkspaceBoard;
@@ -19,6 +20,7 @@ import dev.helix.board.WorkspaceSpecService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -48,19 +50,23 @@ public class TaskController {
 
 	private final TaskCreateService taskCreateService;
 
+	private final TaskDeleteService taskDeleteService;
+
 	private final GitlabSessionToken tokens;
 
 	private final ProjectAccess access;
 
 	public TaskController(TaskBoardService taskBoardService, TaskStatusService taskStatusService,
 			WorkspaceSpecService specs, WorkspaceBoard boards, CurrentProject currentProject,
-			TaskCreateService taskCreateService, GitlabSessionToken tokens, ProjectAccess access) {
+			TaskCreateService taskCreateService, TaskDeleteService taskDeleteService, GitlabSessionToken tokens,
+			ProjectAccess access) {
 		this.taskBoardService = taskBoardService;
 		this.taskStatusService = taskStatusService;
 		this.specs = specs;
 		this.boards = boards;
 		this.currentProject = currentProject;
 		this.taskCreateService = taskCreateService;
+		this.taskDeleteService = taskDeleteService;
 		this.tokens = tokens;
 		this.access = access;
 	}
@@ -69,7 +75,7 @@ public class TaskController {
 	public ResponseEntity<CreatedTask> create(@RequestBody CreateTask request, HttpSession session) {
 		var created = taskCreateService.create(tokens.require(session), currentProject.resolve(session), request.title(),
 				request.kind(), request.fields(), request.attachments(), Boolean.TRUE.equals(request.delegate()),
-				author(session));
+				author(session), username(session));
 		return ResponseEntity.status(HttpStatus.CREATED)
 				.body(new CreatedTask(Integer.toString(created.iid()), created.webUrl()));
 	}
@@ -101,12 +107,42 @@ public class TaskController {
 		}
 	}
 
+	@DeleteMapping("/tasks/{code}")
+	public ResponseEntity<Void> delete(@PathVariable int code, HttpSession session) {
+		ProjectEntity project = currentProject.resolve(session);
+		String token = tokens.require(session);
+		access.requireWorkspaceMaintainer(token, project, user(session), "只有这个项目的维护者可以删除任务。");
+		taskDeleteService.delete(token, project, code, username(session));
+		return ResponseEntity.noContent().build();
+	}
+
 	@PutMapping("/tasks/{code}/owners")
 	public OwnersResponse owners(@PathVariable int code, @RequestBody OwnersRequest request, HttpSession session) {
 		ProjectEntity project = currentProject.resolve(session);
 		String token = tokens.require(session);
-		List<String> owners = taskStatusService.assignOwners(token, project.getId(), code, request.owners());
+		List<String> owners = taskStatusService.assignOwners(token, project.getId(), code, request.owners(),
+				username(session));
 		return new OwnersResponse(owners);
+	}
+
+	@PutMapping("/tasks/{code}/debug-env")
+	public DebugEnvResponse debugEnv(@PathVariable int code, @RequestBody DebugEnvRequest request, HttpSession session) {
+		if (request == null) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "要给出调试环境地址。传空字符串就清掉。");
+		}
+		ProjectEntity project = currentProject.resolve(session);
+		tokens.require(session);
+		String url = boards.saveDebugEnv(project, code, request.url(), username(session));
+		return new DebugEnvResponse(url);
+	}
+
+	@PostMapping("/tasks/{code}/ship")
+	public ResponseEntity<StatusResponse> ship(@PathVariable int code, HttpSession session) {
+		ProjectEntity project = currentProject.resolve(session);
+		String token = tokens.require(session);
+		access.requireMaintainer(token, project, user(session), "只有维护者可以标为已上线。");
+		TaskStatusService.Transition result = taskStatusService.markShipped(token, project.getId(), code);
+		return ResponseEntity.ok(new StatusResponse(result.status(), result.stage(), result.releaseOn()));
 	}
 
 	@PutMapping("/tasks/{code}/release")
@@ -114,7 +150,8 @@ public class TaskController {
 		ProjectEntity project = currentProject.resolve(session);
 		String token = tokens.require(session);
 		access.requireMaintainer(token, project, user(session));
-		String releaseOn = taskStatusService.schedule(project.getId(), code, request.releaseOn());
+		String releaseOn = taskStatusService.schedule(project.getId(), code, request.releaseOn(),
+				username(session));
 		return new ReleaseResponse(releaseOn);
 	}
 
@@ -127,7 +164,8 @@ public class TaskController {
 	public ResponseEntity<StatusResponse> transition(@PathVariable int code, @RequestBody StatusRequest request,
 			HttpSession session) {
 		TaskStatusService.Transition result = taskStatusService.transition(tokens.require(session),
-				currentProject.resolve(session).getId(), code, request.status(), request.releaseOn(), request.owners());
+				currentProject.resolve(session).getId(), code, request.status(), request.releaseOn(), request.owners(),
+				username(session));
 		StatusResponse body = new StatusResponse(result.status(), result.stage(), result.releaseOn());
 		HttpStatus http = result.synced() ? HttpStatus.OK : HttpStatus.CONFLICT;
 		return ResponseEntity.status(http).body(body);
@@ -141,6 +179,14 @@ public class TaskController {
 			if (user.username() != null) {
 				return user.username();
 			}
+		}
+		return "";
+	}
+
+	private static String username(HttpSession session) {
+		if (session != null && session.getAttribute(AuthController.SESSION_USER) instanceof GitlabUser user
+				&& user.username() != null && !user.username().isBlank()) {
+			return user.username();
 		}
 		return "";
 	}
@@ -190,6 +236,12 @@ public class TaskController {
 	}
 
 	public record ReleaseResponse(String releaseOn) {
+	}
+
+	public record DebugEnvRequest(String url) {
+	}
+
+	public record DebugEnvResponse(String url) {
 	}
 
 }
