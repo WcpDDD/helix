@@ -19,7 +19,7 @@ spec:
         - name: harbor-secret
       initContainers:
         - name: prepare
-          image: harbor.oalite.com/devops/helix:20261215-3
+          image: harbor.oalite.com/devops/helix:20261223-1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "mkdir -p /var/helix/work /var/helix/agents /var/helix/workers /var/helix/agentkit/backend /var/helix/agentkit/worker"]
           volumeMounts:
@@ -27,7 +27,7 @@ spec:
               mountPath: /var/helix
       containers:
         - name: backend
-          image: harbor.oalite.com/devops/helix:20261215-3
+          image: harbor.oalite.com/devops/helix:20261223-1
           imagePullPolicy: IfNotPresent
           workingDir: /var/helix
           ports:
@@ -87,7 +87,7 @@ spec:
               mountPath: /var/helix/secrets
               readOnly: true
         - name: web
-          image: harbor.oalite.com/devops/helix-web:20261214-1
+          image: harbor.oalite.com/devops/helix-web:20261223-1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

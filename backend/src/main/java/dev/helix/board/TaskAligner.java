@@ -22,6 +22,8 @@ public class TaskAligner {
 
 	private final WorkspaceBoard boards;
 
+	private final dev.helix.worker.IssueResourceService resources;
+
 	private final GitlabSessionCredential credential;
 
 	private final ScheduledExecutorService executor;
@@ -29,9 +31,10 @@ public class TaskAligner {
 	private final AtomicBoolean running = new AtomicBoolean(false);
 
 	public TaskAligner(TaskStatusService statuses, WorkspaceBoard boards, GitlabSessionCredential credential,
-			HelixProperties properties) {
+			HelixProperties properties, dev.helix.worker.IssueResourceService resources) {
 		this.statuses = statuses;
 		this.boards = boards;
+		this.resources = resources;
 		this.credential = credential;
 		Duration interval = properties.alignInterval() == null ? DEFAULT_INTERVAL : properties.alignInterval();
 		long delay = Math.max(1, interval.toMillis());
@@ -54,6 +57,7 @@ public class TaskAligner {
 		try {
 			boards.refresh(accessToken);
 			statuses.align(accessToken);
+			resources.releaseFinished();
 		}
 		finally {
 			running.set(false);

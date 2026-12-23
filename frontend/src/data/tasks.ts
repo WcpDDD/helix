@@ -101,6 +101,25 @@ export function statusTone(status: TaskStatus): string {
   return 'active'
 }
 
+export const deliveryStatusOrder: TaskStatus[] = [
+  '审阅中',
+  '可上线',
+  '待上线池',
+  '实现中',
+  '提案中',
+  '已驳回',
+  '已上线',
+  '已关闭',
+]
+
+export function compareDelivery(left: Task, right: Task): number {
+  const leftRank = deliveryStatusOrder.indexOf(left.status)
+  const rightRank = deliveryStatusOrder.indexOf(right.status)
+  if (leftRank !== rightRank) return leftRank - rightRank
+  if (!!left.hitl !== !!right.hitl) return left.hitl ? -1 : 1
+  return Number(right.code) - Number(left.code)
+}
+
 const readyStatuses: TaskStatus[] = ['可上线', '待上线池', '已上线']
 
 export function issueLayers(issues: TaskIssue[], edges: IssueEdge[]): TaskIssue[][] {

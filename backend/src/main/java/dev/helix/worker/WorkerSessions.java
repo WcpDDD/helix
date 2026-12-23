@@ -49,6 +49,10 @@ public final class WorkerSessions {
 		return board.running();
 	}
 
+	public void release(int issue) {
+		board.release(issue);
+	}
+
 	public Result accept(String body) {
 		int number;
 		try {

@@ -56,10 +56,12 @@ public class TaskController {
 
 	private final ProjectAccess access;
 
+	private final dev.helix.worker.IssueResourceService resources;
+
 	public TaskController(TaskBoardService taskBoardService, TaskStatusService taskStatusService,
 			WorkspaceSpecService specs, WorkspaceBoard boards, CurrentProject currentProject,
 			TaskCreateService taskCreateService, TaskDeleteService taskDeleteService, GitlabSessionToken tokens,
-			ProjectAccess access) {
+			ProjectAccess access, dev.helix.worker.IssueResourceService resources) {
 		this.taskBoardService = taskBoardService;
 		this.taskStatusService = taskStatusService;
 		this.specs = specs;
@@ -69,6 +71,7 @@ public class TaskController {
 		this.taskDeleteService = taskDeleteService;
 		this.tokens = tokens;
 		this.access = access;
+		this.resources = resources;
 	}
 
 	@PostMapping("/tasks")
@@ -113,6 +116,7 @@ public class TaskController {
 		String token = tokens.require(session);
 		access.requireWorkspaceMaintainer(token, project, user(session), "只有这个项目的维护者可以删除任务。");
 		taskDeleteService.delete(token, project, code, username(session));
+		resources.releaseIfFinished(project.getId(), code, "已关闭");
 		return ResponseEntity.noContent().build();
 	}
 
@@ -142,7 +146,17 @@ public class TaskController {
 		String token = tokens.require(session);
 		access.requireMaintainer(token, project, user(session), "只有维护者可以标为已上线。");
 		TaskStatusService.Transition result = taskStatusService.markShipped(token, project.getId(), code);
+		resources.releaseIfFinished(project.getId(), code, result.status());
 		return ResponseEntity.ok(new StatusResponse(result.status(), result.stage(), result.releaseOn()));
+	}
+
+	@PostMapping("/tasks/{code}/resources/release")
+	public dev.helix.worker.IssueResourceService.ReleaseResult releaseResources(@PathVariable int code,
+			HttpSession session) {
+		ProjectEntity project = currentProject.resolve(session);
+		String token = tokens.require(session);
+		access.requireMaintainer(token, project, user(session), "只有维护者可以释放任务资源。");
+		return resources.releaseTask(project.getId(), code);
 	}
 
 	@PutMapping("/tasks/{code}/release")
@@ -163,9 +177,13 @@ public class TaskController {
 	@PostMapping("/tasks/{code}/status")
 	public ResponseEntity<StatusResponse> transition(@PathVariable int code, @RequestBody StatusRequest request,
 			HttpSession session) {
+		ProjectEntity project = currentProject.resolve(session);
 		TaskStatusService.Transition result = taskStatusService.transition(tokens.require(session),
-				currentProject.resolve(session).getId(), code, request.status(), request.releaseOn(), request.owners(),
+				project.getId(), code, request.status(), request.releaseOn(), request.owners(),
 				username(session));
+		if (result.synced()) {
+			resources.releaseIfFinished(project.getId(), code, result.status());
+		}
 		StatusResponse body = new StatusResponse(result.status(), result.stage(), result.releaseOn());
 		HttpStatus http = result.synced() ? HttpStatus.OK : HttpStatus.CONFLICT;
 		return ResponseEntity.status(http).body(body);

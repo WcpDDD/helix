@@ -22,9 +22,28 @@ public final class WorkerGateway {
 
 	public static void handle(HttpExchange exchange, WorkerSessions sessions, CodeDesk code, DeskBoard desk)
 			throws IOException {
+		handle(exchange, sessions, code, desk, null);
+	}
+
+	public static void handle(HttpExchange exchange, WorkerSessions sessions, CodeDesk code, DeskBoard desk,
+			IssueHold hold) throws IOException {
 		String method = exchange.getRequestMethod();
 		String path = exchange.getRequestURI().getPath();
 		try {
+			if (hold != null && "/workspaces".equals(path) && "GET".equals(method)) {
+				reply(exchange, hold.list());
+				return;
+			}
+			if (hold != null && path.startsWith("/workspaces/") && path.endsWith("/release") && "POST".equals(method)) {
+				exchange.getRequestBody().readAllBytes();
+				String[] bits = path.split("/");
+				if (bits.length != 4) {
+					write(exchange, 404, "{\"detail\":\"没有这个接口。\"}");
+					return;
+				}
+				reply(exchange, hold.release(Integer.parseInt(bits[2])));
+				return;
+			}
 			if ("/sessions".equals(path)) {
 				if (!"POST".equals(method)) {
 					write(exchange, 405, "");

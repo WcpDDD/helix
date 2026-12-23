@@ -68,6 +68,75 @@ public final class IssueWorkspace {
 		return space;
 	}
 
+	public static List<Integer> list(Path root) {
+		Path base = root.toAbsolutePath().normalize();
+		if (!Files.isDirectory(base)) {
+			return List.of();
+		}
+		List<Integer> issues = new ArrayList<>();
+		try (Stream<Path> walk = Files.list(base)) {
+			for (Path path : walk.toList()) {
+				String name = path.getFileName() == null ? "" : path.getFileName().toString();
+				if (!name.startsWith("issue-") || !Files.isDirectory(path)) {
+					continue;
+				}
+				try {
+					int issue = Integer.parseInt(name.substring("issue-".length()));
+					if (issue > 0) {
+						issues.add(issue);
+					}
+				}
+				catch (NumberFormatException ignored) {
+					// 不是 issue 工作区。
+				}
+			}
+		}
+		catch (IOException exception) {
+			throw new WorkspaceException("工作区没有读到。");
+		}
+		issues.sort(Integer::compareTo);
+		return List.copyOf(issues);
+	}
+
+	public static synchronized boolean release(Path root, int issueNumber, Map<String, String> environment) {
+		if (issueNumber <= 0) {
+			throw new WorkspaceException("issue 编号不对。");
+		}
+		Path base = root.toAbsolutePath().normalize();
+		Path space = base.resolve("issue-" + issueNumber).normalize();
+		if (!space.startsWith(base) || space.equals(base)) {
+			throw new WorkspaceException("issue 工作区不能离开 worker 目录。");
+		}
+		boolean present = Files.exists(space);
+		Path source = existingSource(base, environment);
+		if (source != null && present) {
+			gitQuiet(source, "worktree", "remove", "--force", space.toString());
+		}
+		if (Files.exists(space)) {
+			deleteTree(space);
+		}
+		if (source != null) {
+			gitQuiet(source, "branch", "-D", "helix/issue-" + issueNumber);
+			gitQuiet(source, "worktree", "prune");
+		}
+		return present;
+	}
+
+	static void deleteTree(Path root) {
+		if (root == null || !Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
+			return;
+		}
+		try (Stream<Path> walk = Files.walk(root)) {
+			List<Path> paths = walk.sorted((left, right) -> right.compareTo(left)).toList();
+			for (Path path : paths) {
+				Files.deleteIfExists(path);
+			}
+		}
+		catch (IOException exception) {
+			throw new WorkspaceException("工作区没有删掉。");
+		}
+	}
+
 	public static final String NO_SKILL = "helix-none";
 
 	public static List<String> enabledSkills(Path workspace, List<String> requested) {
@@ -211,6 +280,30 @@ public final class IssueWorkspace {
 			}
 		}
 		return Map.copyOf(copy);
+	}
+
+	private static Path existingSource(Path root, Map<String, String> environment) {
+		String local = value(environment, "HELIX_REPO");
+		if (local != null) {
+			Path repo = Path.of(local).toAbsolutePath().normalize();
+			if (Files.exists(repo.resolve(".git"))) {
+				return repo;
+			}
+		}
+		Path mirror = root.resolve("mirror").normalize();
+		if (Files.exists(mirror.resolve(".git"))) {
+			return mirror;
+		}
+		return null;
+	}
+
+	private static void gitQuiet(Path directory, String... args) {
+		try {
+			git(directory, null, args);
+		}
+		catch (RuntimeException ignored) {
+			// 工作区目录仍会删掉。
+		}
 	}
 
 	private static Path source(Path root, Map<String, String> environment) {

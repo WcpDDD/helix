@@ -154,6 +154,35 @@ public final class ConversationBoard {
 		return new WorkerSessions.Result(200, json.writeValueAsString(payload));
 	}
 
+	public void release(int issueNumber) {
+		List<String> keys = new ArrayList<>();
+		for (Map.Entry<String, IssueTalk> entry : talks.entrySet()) {
+			if (entry.getValue().issueNumber == issueNumber) {
+				keys.add(entry.getKey());
+			}
+		}
+		for (String key : keys) {
+			IssueTalk talk = talks.get(key);
+			if (talk == null) {
+				continue;
+			}
+			synchronized (talk.lock) {
+				if (talk.busy) {
+					String thread = null;
+					ensureCurrent(talk);
+					thread = current(talk).threadId;
+					talk.busy = false;
+					if (thread != null && !thread.isBlank()) {
+						runner.cancel(thread);
+					}
+				}
+			}
+			talks.remove(key, talk);
+		}
+		IssueWorkspace.deleteTree(root.resolve("conversations").resolve("issue-" + issueNumber + ".json"));
+		IssueWorkspace.deleteTree(root.resolve("conversations").resolve("issue-" + issueNumber));
+	}
+
 	public WorkerSessions.Result stop(int issueNumber, String agentId) {
 		String name = agentId == null ? "" : agentId;
 		IssueTalk talk = talks.get(issueNumber + ":" + name);

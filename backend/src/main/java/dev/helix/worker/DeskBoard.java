@@ -228,6 +228,22 @@ public final class DeskBoard {
 		}
 	}
 
+	public void release(int issue) {
+		desk(issue);
+		IssueDesk desk = desks.remove(issue);
+		if (desk != null) {
+			synchronized (desk.lock) {
+				for (Chat chat : desk.chats) {
+					if (chat.busy && chat.threadId != null && !chat.threadId.isBlank()) {
+						runner.cancel(chat.threadId);
+					}
+					chat.busy = false;
+				}
+			}
+		}
+		IssueWorkspace.deleteTree(file(issue));
+	}
+
 	public WorkerSessions.Result stop(int issue, String id) {
 		IssueDesk desk = desk(issue);
 		if (desk == null) {

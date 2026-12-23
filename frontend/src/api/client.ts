@@ -326,11 +326,17 @@ export function fetchAgents(): Promise<AgentRecord[]> {
   return fetchIssueJson<AgentRecord[]>('/api/agents')
 }
 
+export interface WorkerWorkspace {
+  issue: number
+  name: string
+}
+
 export interface WorkerRecord {
   id: string
   name: string
   alive: boolean
   lastHeartbeat: string
+  workspaces?: WorkerWorkspace[]
 }
 
 export function fetchWorkers(): Promise<WorkerRecord[]> {
@@ -809,6 +815,21 @@ export async function markTaskShipped(code: string): Promise<{ status: string; s
     throw new Error(message || '没有标成已上线。')
   }
   return { status: body.status, stage: body.stage }
+}
+
+export async function releaseTaskResources(code: string): Promise<number[]> {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(code)}/resources/release`, { method: 'POST' })
+  const body = (await response.json().catch(() => null)) as {
+    released?: number[]
+    detail?: string
+    message?: string
+  } | null
+  if (!response.ok) {
+    const message = body?.detail || body?.message
+    if (response.status === 403) throw new Error(message || '只有维护者可以释放任务资源。')
+    throw new Error(message || '任务资源没有释放。')
+  }
+  return body?.released ?? []
 }
 
 export async function deleteTask(code: string): Promise<void> {

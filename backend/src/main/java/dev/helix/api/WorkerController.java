@@ -51,14 +51,25 @@ public class WorkerController {
 
 	private final AgentPresence presence;
 
+	private final dev.helix.worker.IssueResourceService resources;
+
+	private final dev.helix.auth.GitlabSessionToken tokens;
+
+	private final dev.helix.board.ProjectAccess access;
+
 	public WorkerController(WorkerRegistry registry, SubtaskScheduler scheduler, AgentSessionService agentSessions,
-			CurrentProject currentProject, WorkerIssueRead issueRead, AgentPresence presence) {
+			CurrentProject currentProject, WorkerIssueRead issueRead, AgentPresence presence,
+			dev.helix.worker.IssueResourceService resources, dev.helix.auth.GitlabSessionToken tokens,
+			dev.helix.board.ProjectAccess access) {
 		this.registry = registry;
 		this.scheduler = scheduler;
 		this.agentSessions = agentSessions;
 		this.currentProject = currentProject;
 		this.issueRead = issueRead;
 		this.presence = presence;
+		this.resources = resources;
+		this.tokens = tokens;
+		this.access = access;
 	}
 
 	@GetMapping("/issues/{number}/agent-session")
@@ -353,8 +364,16 @@ public class WorkerController {
 	}
 
 	@GetMapping("/workers")
-	public List<WorkerView> list() {
-		return registry.list();
+	public List<dev.helix.worker.IssueResourceService.WorkerResources> list() {
+		return resources.workers();
+	}
+
+	@PostMapping("/workers/resources/sweep")
+	public dev.helix.worker.IssueResourceService.SweepResult sweep(HttpSession session) {
+		dev.helix.board.ProjectEntity project = currentProject.resolve(session);
+		String token = tokens.require(session);
+		access.requireMaintainer(token, project, user(session), "只有维护者可以清理已结束任务的资源。");
+		return resources.releaseFinished();
 	}
 
 	@PostMapping("/workers/heartbeat")

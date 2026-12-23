@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import { fetchWorkers, type WorkerRecord } from '@/api/client'
 
 const workers = ref<WorkerRecord[]>([])
@@ -61,6 +62,18 @@ function formatHeartbeat(value: string): string {
           <div>
             <dt>最近心跳</dt>
             <dd>{{ formatHeartbeat(worker.lastHeartbeat) }}</dd>
+          </div>
+          <div>
+            <dt>工作区</dt>
+            <dd v-if="!worker.workspaces || worker.workspaces.length === 0">现在没有工作区。</dd>
+            <dd v-else>
+              <ul class="spaces">
+                <li v-for="space in worker.workspaces" :key="space.issue">
+                  <RouterLink :to="`/tasks/${space.issue}`">#{{ space.issue }}</RouterLink>
+                  <span>{{ space.name }}</span>
+                </li>
+              </ul>
+            </dd>
           </div>
         </dl>
       </li>
@@ -155,5 +168,28 @@ dd {
   margin: 0;
   font-size: 14px;
   overflow-wrap: anywhere;
+}
+
+.spaces {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.spaces li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.spaces a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.spaces span {
+  color: var(--muted);
 }
 </style>

@@ -46,4 +46,11 @@ public interface IssueRepository extends JpaRepository<IssueEntity, Long> {
 			""")
 	List<IssueEntity> findForProject(Long projectId);
 
+	@Query("""
+			select issue from IssueEntity issue
+			join fetch issue.task
+			join fetch issue.project
+			""")
+	List<IssueEntity> findAllFetched();
+
 }

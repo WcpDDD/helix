@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { fetchIssueAgents, createIssueAgentSession, fetchAgentConversations, fetchAgentConversation, fetchWorkSessions, openWorkSession, sendAgentConversation, fetchConversationFile, fetchIssueBody, fetchIssueNotes, fetchGoal, startGoal, stopGoal, confirmHitl, releaseHitl, scheduleRelease, deleteTask, markTaskShipped, uploadHomeFile, type HomeAgentFile, type IssueAgent, type ConversationMessage, type ConversationPart, type IssueNote, type GoalStatus } from '@/api/client'
+import { fetchIssueAgents, createIssueAgentSession, fetchAgentConversations, fetchAgentConversation, fetchWorkSessions, openWorkSession, sendAgentConversation, fetchConversationFile, fetchIssueBody, fetchIssueNotes, fetchGoal, startGoal, stopGoal, confirmHitl, releaseHitl, scheduleRelease, deleteTask, markTaskShipped, releaseTaskResources, uploadHomeFile, type HomeAgentFile, type IssueAgent, type ConversationMessage, type ConversationPart, type IssueNote, type GoalStatus } from '@/api/client'
 import { useProjectStore } from '@/stores/projects'
 import { clipboardFiles, namedPaste, picture } from '@/pasteFiles'
 import TaskNext from '@/components/TaskNext.vue'
@@ -29,6 +29,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   refresh: []
+  hitlDone: []
   release: [date: string]
   owners: [owners: string[]]
   deleted: [code: string]
@@ -47,6 +48,11 @@ const deleteError = ref('')
 const confirmShip = ref(false)
 const shipping = ref(false)
 const shipError = ref('')
+const confirmRelease = ref(false)
+const moreOpen = ref(false)
+const releasing = ref(false)
+const releaseResourceError = ref('')
+const releasedNote = ref('')
 
 watch(
   () => props.task.code,
@@ -55,8 +61,33 @@ watch(
     deleteError.value = ''
     confirmShip.value = false
     shipError.value = ''
+    confirmRelease.value = false
+    releaseResourceError.value = ''
+    releasedNote.value = ''
   },
 )
+
+async function releaseResources() {
+  if (!maintainer.value || releasing.value || shipping.value || deleting.value) return
+  if (!confirmRelease.value) {
+    confirmRelease.value = true
+    releaseResourceError.value = ''
+    releasedNote.value = ''
+    return
+  }
+  releasing.value = true
+  releaseResourceError.value = ''
+  try {
+    const released = await releaseTaskResources(props.task.code)
+    confirmRelease.value = false
+    releasedNote.value = released.length === 0 ? '这张任务现在没有工作区。' : `已释放 ${released.map((issue) => '#' + issue).join('、')}。`
+  } catch (error) {
+    releaseResourceError.value = error instanceof Error ? error.message : '任务资源没有释放。'
+    confirmRelease.value = false
+  } finally {
+    releasing.value = false
+  }
+}
 
 async function shipTask() {
   if (!canShip.value || shipping.value || deleting.value) return
@@ -414,6 +445,7 @@ async function submitHitl() {
     hitlDraft.value = ''
     hitlFiles.value = []
     emit('refresh')
+    emit('hitlDone')
   } catch (error) {
     hitlError.value = error instanceof Error ? error.message : '确认没有送出去'
   } finally {
@@ -429,6 +461,7 @@ async function dismissHitl() {
     applyGoal(status)
     hitlCleared.value = true
     emit('refresh')
+    emit('hitlDone')
   } catch (error) {
     hitlError.value = error instanceof Error ? error.message : '确认没有结束'
   } finally {
@@ -735,6 +768,11 @@ function foldHitl() {
 
 function onKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
+  if (document.querySelector('.palette-mask, .help-mask')) return
+  if (moreOpen.value) {
+    moreOpen.value = false
+    return
+  }
   if (fileView.value) {
     fileView.value = null
     return
@@ -1440,7 +1478,7 @@ onUnmounted(() => {
   <section class="detail" aria-labelledby="task-detail-title">
     <header class="detail-head">
       <div class="detail-title">
-        <button class="back" type="button" @click="emit('close')">返回列表</button>
+        <button class="back" type="button" @click="emit('close')">返回</button>
         <span class="code">#{{ task.code }}</span>
         <button type="button" class="local-agent" @click="copyLocalAgentPrompt">
           {{ localAgentCopied ? '已复制' : '本地Agent继续' }}
@@ -1448,14 +1486,25 @@ onUnmounted(() => {
         <button type="button" class="refresh-detail" :disabled="detailRefreshing" @click="refreshDetailData">
           {{ detailRefreshing ? '刷新中…' : '刷新' }}
         </button>
-        <button v-if="canShip" type="button" class="ship-task" :disabled="shipping || deleting" @click="shipTask">
-          {{ shipping ? '标记中' : confirmShip ? '确认已上线' : '已上线' }}
-        </button>
-        <button v-if="canDelete" type="button" class="delete-task" :disabled="deleting || shipping" @click="removeTask">
-          {{ deleting ? '删除中' : confirmDelete ? '确认删除' : '删除任务' }}
-        </button>
+        <div class="more">
+          <button type="button" class="more-toggle" :aria-expanded="moreOpen" @click="moreOpen = !moreOpen">更多</button>
+          <div v-if="moreOpen" class="more-menu">
+            <button v-if="canShip" type="button" class="ship-task" :disabled="shipping || deleting" @click="shipTask">
+              {{ shipping ? '标记中' : confirmShip ? '确认已上线' : '已上线' }}
+            </button>
+            <button v-if="maintainer" type="button" class="release-resources" :disabled="releasing || shipping || deleting" @click="releaseResources">
+              {{ releasing ? '释放中' : confirmRelease ? '确认释放资源' : '释放资源' }}
+            </button>
+            <button v-if="canDelete" type="button" class="delete-task" :disabled="deleting || shipping" @click="removeTask">
+              {{ deleting ? '删除中' : confirmDelete ? '确认删除' : '删除任务' }}
+            </button>
+          </div>
+        </div>
       </div>
       <p v-if="shipError" class="release-error">{{ shipError }}</p>
+      <p v-if="confirmRelease" class="delete-note">会删掉这张任务和子 issue 在 worker 上的工作区、编辑器和会话。</p>
+      <p v-if="releaseResourceError" class="release-error">{{ releaseResourceError }}</p>
+      <p v-if="releasedNote" class="delete-note">{{ releasedNote }}</p>
       <p v-if="confirmDelete" class="delete-note">会从 GitLab 删掉这张任务{{ hasChildren ? '和它的子 issue' : '' }}，删掉后找不回来。</p>
       <p v-if="deleteError" class="release-error">{{ deleteError }}</p>
       <h2 id="task-detail-title">{{ task.description }}</h2>
@@ -1968,12 +2017,53 @@ onUnmounted(() => {
 
 .detail-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
 
+.detail-title button,
+.detail-title .code {
+  white-space: nowrap;
+}
+
 .detail-title .local-agent {
   margin-left: auto;
+}
+
+.more {
+  position: relative;
+}
+
+.more-toggle,
+.more-menu button {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 10px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 8;
+  display: grid;
+  gap: 6px;
+  min-width: 148px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+@media (max-width: 800px) {
+  .more-menu {
+    right: auto;
+    left: 0;
+  }
 }
 
 .back,
@@ -3569,6 +3659,7 @@ textarea {
 }
 
 .ship-task,
+.release-resources,
 .delete-task {
   border: 1px solid var(--danger-soft);
   color: var(--danger);
@@ -3588,6 +3679,7 @@ textarea {
 }
 
 .ship-task:disabled,
+.release-resources:disabled,
 .delete-task:disabled {
   opacity: 0.45;
   cursor: default;

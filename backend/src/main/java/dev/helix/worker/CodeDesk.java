@@ -91,6 +91,17 @@ public final class CodeDesk {
 		return session;
 	}
 
+	public void release(int issue) {
+		Session session = sessions.remove(issue);
+		if (session != null) {
+			session.running.stop();
+		}
+		Path data = root.resolve("code-data").resolve("issue-" + issue).normalize();
+		if (data.startsWith(root) && !data.equals(root)) {
+			IssueWorkspace.deleteTree(data);
+		}
+	}
+
 	public void close() {
 		idle.interrupt();
 		for (Session session : sessions.values()) {

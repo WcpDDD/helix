@@ -83,7 +83,8 @@ public final class WorkerProcess {
 				runtime.cancel(thread);
 			}
 		});
-		http.createContext("/", exchange -> WorkerGateway.handle(exchange, sessions, desk, chats));
+		IssueHold hold = new IssueHold(root, System.getenv(), sessions, desk, chats);
+		http.createContext("/", exchange -> WorkerGateway.handle(exchange, sessions, desk, chats, hold));
 		http.start();
 		startCodeProxy(desk);
 		String address = advertised(setting("HELIX_WORKER_ADDRESS", ""), http.getAddress().getPort());
